@@ -3,6 +3,20 @@
 `game-toolkit` Claude Code plugin — game design contracts, design-doc workflows, and a Godot asset pipeline.
 （3.0.0 起不再提供 slash command；历史版本的记载保持原样。）
 
+## 4.20.0 (2026-11-19)
+
+设计表可以是带 JSON 数据块的 HTML：三处读者认它。起因是一个使用方项目把设计表从 CSV 换成 HTML 文件（数据放在 `<script type="application/json">` 里、一个格子一行）；插件侧的改法都是通用的，不认任何具体格式。
+
+- **generate-assets 新增 `type: command` 数据源**：配置一个参数数组，不经 shell、在工程根运行、标准输入为空，标准输出是 JSON 数组（每项一个行对象、值为字符串）；之后 `id_column`、`columns` 照 csv 的口径处理（行处理抽成 csv 与 command 共用的一份，csv 的行为和报错文字不变）。命令失败、输出不是对象数组、键重复、缺 id 列都报清楚的错。项目用自己的读表命令提供行数据，表是什么格式插件不管。
+- **sync-docs-ahead**：`.html` 可以作设计输入和出处，锚点取文件物理行号 `L<行号>`；增量判据本来就按文件字节 SHA-256，不需要改。
+- **collect-rulings**：`.html` 加进可核对的文件，比对前逐行把 JSON 的 `\uXXXX` 转义还原（行号不变），被转义的 `<` `>` `&` 也能核上；出处的文件名在网址里（`https://…/x.html`）时按「不是仓库文件」跳过、只计数，和飞书页一样，避免引网页一律报「在仓库里找不到」（`.md` 网址同样受益）。
+- **测试**：新增 34 条，全量 1527 通过。
+- **冷启动评测**（改了 asset-config 的 SKILL.md 与 generate-assets 的字段说明，按规矩发版前跑）：两轮自动考点 6/6、11/11；人工核对第一轮先问能力再问后端和模型、每题给候选不替用户定。第二轮指出三处指引与实现不一致，核过都是本版之前就有的，记在仓库 issue 里，不在本版修。
+- **使用者要注意**：
+  - 配了 `type: command` 的话，`check` 也会运行那条命令（要逐条验模板）。
+  - 只还原 `\uXXXX`，`\n`、`\"` 等别的 JSON 转义不碰：引文跨了格子里的换行会核不上。
+  - 只认 `.html`，不认 `.htm`；HTML 实体（`&lt;` 这类）不还原；command 没有超时字段（标准输入为空已堵掉最常见的卡住原因）。
+
 ## 4.19.0 (2026-11-09)
 
 book-to-reference 重写为本插件的维护者流程：把一本书导入或迁移进本插件源码里的 `game-design-theory`。导入 Sylvester（4.18.0）时走通的做法写回成随包的任务书、格式说明和确定性脚本。
