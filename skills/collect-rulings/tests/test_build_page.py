@@ -427,3 +427,57 @@ def test_confirmation_render_hook_is_included(tmp_path):
     assert bp.main([str(src)]) == 0
     html = (tmp_path / "裁决单.html").read_text(encoding="utf-8")
     assert 'if (d.kind === "confirmation") head.append(el("span",{class:"tag confirm",text:"请确认"}))' in html
+
+
+# ---- HTML：内嵌 JSON 的 \uXXXX 转义还原后再找原文 ----
+
+_HTML_TABLE = (
+    '<script type="application/json" id="table">\n'
+    '{\n'
+    '  "rows": [\n'
+    '    {\n'
+    '      "id": "A",\n'
+    '      "note": "伤害 \\u003c 10 \\u0026 速度 \\u003e 3",\n'
+    '      "tail": "上一格\\u000a换行"\n'
+    '    },\n'
+    '    {\n'
+    '      "note": "第二条"\n'
+    '    }\n'
+    '  ]\n'
+    '}\n'
+    '</script>\n'
+)
+
+
+def test_html_quote_is_checked_after_unescaping_json(tmp_path):
+    """以前 .html 不在可核对的后缀里，引到它的原文一律算「跳过」；被转义成 \\u003c 的 < > & 也对不上。"""
+    root = _repo(tmp_path, {"docs/表.html": _HTML_TABLE})
+    warnings, c = bp.check_quotes(_quote_sheet(["表.html:6", "伤害 < 10 & 速度 > 3"],
+                                               ["docs/表.html:10", "第二条"]), root)
+    # 第二条在第 10 行：第 7 行那格里还原出的换行不会把后面的行号往后挪
+    assert warnings == [] and c["ok"] == 2 and c["skipped"] == 0
+
+
+def test_html_quote_with_wrong_line_is_reported_not_skipped(tmp_path):
+    root = _repo(tmp_path, {"表.html": _HTML_TABLE})
+    warnings, c = bp.check_quotes(_quote_sheet(["表.html:3", "伤害 < 10 & 速度 > 3"]), root)
+    assert c["bad"] == 1 and c["skipped"] == 0 and "第 6 行" in warnings[0]
+
+
+def test_unescape_json_u_only_touches_real_u_escapes():
+    u = bp._unescape_json_u
+    assert u(r"a \u003c b \u0026 c") == "a < b & c"
+    assert u(r"\ud83d\ude00 \u0041\ud83d\ude00") == "\U0001F600 A\U0001F600"   # 代理对合成一个字符
+    assert u(r"\\u003c") == r"\\u003c"            # 反斜杠成对：字面的反斜杠加 u003c
+    assert u(r"\\\u003c") == "\\\\<"              # 一对字面反斜杠，后面才是转义
+    assert u(r"\ud83d 落单") == r"\ud83d 落单"     # 落单的代理项不是合法字符
+    assert u(r"\n \" \t") == r"\n \" \t"          # 别的 JSON 转义不碰
+
+
+def test_file_name_inside_a_url_is_not_a_repo_file(tmp_path):
+    """网页出处（多半以 .html 结尾）和飞书页一样不核：html 成了可核对的后缀之后，
+    不能让每条引网页的出处都报「在仓库里找不到」。仓库里有同名文件也不拿它顶替。"""
+    root = _repo(tmp_path, {"docs/index.html": "仓库里的另一句\n"})
+    warnings, c = bp.check_quotes(_quote_sheet(["https://example.com/guide/index.html 第 3 节", "网页上的一句"],
+                                               ["官方文档 https://example.com/README.md", "网页上的另一句"]), root)
+    assert warnings == [] and c["skipped"] == 2

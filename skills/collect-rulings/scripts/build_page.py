@@ -8,8 +8,9 @@
 引文对不上原文）照出页、退出码 0。默认输出与输入同目录同名 .html。生成的页面不依赖网络，浏览器直接打开。
 
 引文核对：quotes 的出处里认得出仓库文件（`物品规则.md:42`、`README.md 第 94 行`）就去那个文件里
-逐字找原文，比对时忽略空白、全角半角和 Markdown 标记，原文里的「……」按分段找。找不到、行号对不上、
-同名文件不止一个，都只提醒；认不出文件的出处（飞书账本、评审意见）不核，只计数。
+逐字找原文，比对时忽略空白、全角半角和 Markdown 标记，原文里的「……」按分段找；HTML 文件先把
+内嵌 JSON 的 \\uXXXX 转义还原成字符（行号不变）。找不到、行号对不上、
+同名文件不止一个，都只提醒；认不出文件的出处（飞书账本、评审意见、网址）不核，只计数。
 仓库根默认取裁决单所在的 git 仓库，--root 可以改。
 
 裁决单.json 的形状见 ../examples/裁决单.example.json；字段含义见 SKILL.md「写题」。
@@ -175,7 +176,7 @@ def validate(data: dict) -> "tuple[list, list]":
 
 
 # ---- 引文核对：出处认得出仓库文件，就去文件里逐字找原文 ----
-QUOTE_EXT = "md|csv|txt|json|yaml|yml|ini|toml|py|h|hpp|cpp|cs|gd|ts|js"
+QUOTE_EXT = "md|csv|txt|json|yaml|yml|ini|toml|py|h|hpp|cpp|cs|gd|ts|js|html"
 # 扩展名后面不能再跟文件名字符，也不能是「.backup.md」这种多重扩展名的中段
 _EXT_END = re.compile(r"\.(?:%s)(?![A-Za-z0-9]|\.[A-Za-z0-9])" % QUOTE_EXT, re.I)
 _EXT_TAIL = re.compile(r"\.(?:%s)$" % QUOTE_EXT, re.I)
@@ -194,7 +195,26 @@ _VERSION_ROW = re.compile(r"^\s*\|\s*v\d")
 _VERSION_HEADING = re.compile(r"^#+\s*版本(?:历史|记录)\s*$")
 # 文件名前面允许出现的字符：开头、空白、常见标点、路径分隔符、反引号
 _BOUNDARY = set(" \t，,。；;：:、「」『』（）()[]【】《》<>\"'“”‘’/`")
+_URL_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:$")  # 紧挨在「//」前面的 https: 之类
+# HTML 里内嵌的 JSON 常把 < > & 写成 \u003c \u003e \u0026（防止提前闭合 <script>）。
+# 前面的反斜杠成对才是转义的开头：「\\u003c」是字面的反斜杠加 u003c，不还原。
+_JSON_U_LEAD = r"(?<!\\)((?:\\\\)*)"
+_JSON_U_PAIR = re.compile(_JSON_U_LEAD + r"\\u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})")
+_JSON_U = re.compile(_JSON_U_LEAD + r"\\u([0-9a-fA-F]{4})")
 csv.field_size_limit(min(sys.maxsize, 2 ** 31 - 1))
+
+
+def _unescape_json_u(line: str) -> str:
+    """把一行里 JSON 的 \\uXXXX 转义还原成字符：先合代理对，再还原单个的；落单的代理项不是合法字符，原样留着。
+    只动 \\uXXXX，\\n、\\" 这些别的 JSON 转义不碰。按行做，还原出的换行不会挪动后面的行号。"""
+    def pair(m: "re.Match") -> str:
+        hi, lo = int(m.group(2), 16), int(m.group(3), 16)
+        return m.group(1) + chr(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))
+
+    def single(m: "re.Match") -> str:
+        n = int(m.group(2), 16)
+        return m.group(0) if 0xD800 <= n <= 0xDFFF else m.group(1) + chr(n)
+    return _JSON_U.sub(single, _JSON_U_PAIR.sub(pair, line))
 
 
 def _norm(text: str, markup: bool = False) -> str:
@@ -279,6 +299,10 @@ def resolve_source(src: str, by_name: dict) -> "tuple[str | None, object, tuple 
     while start > 0 and (src[start - 1] == "/" or src[start - 1] not in _BOUNDARY):
         start -= 1
     written = src[start:m.end()]
+    # 网址里的文件名（https://…/index.html）不是仓库文件，和飞书页一样不核。
+    # 可核对的后缀加上 html 之后，引网页的出处不能全变成「在仓库里找不到」
+    if written.startswith("//") and _URL_SCHEME.search(src, 0, start):
+        return None, None, None
     best, cands = 0, []
     for name, rels in by_name.items():
         if head.endswith(name):
@@ -319,7 +343,10 @@ def _view(path: Path) -> dict:
             units, norms, version, note = [], [], [], "（这个 CSV 解析不了：%s，按文件行号）" % exc
     if not units:
         after = False
+        html_file = path.suffix.lower() == ".html"
         for ln in text.splitlines():
+            if html_file:
+                ln = _unescape_json_u(ln)
             after = after or bool(_VERSION_HEADING.match(ln))
             units.append(ln)
             norms.append(_norm(_BLOCK_PREFIX.sub("", ln), markup=True))

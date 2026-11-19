@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -116,6 +117,42 @@ def test_colliding_output_filenames_reported(tmp_path):
     cfg = _write(tmp_path, conf)
     assert not check_config(cfg, tmp_path).ok
 
+
+
+def _rows_command(tmp_path: Path, rows) -> list:
+    """一个打印行的命令：[当前 Python, rows.py]，在工程根下跑。"""
+    (tmp_path / "rows.py").write_text(
+        "import json, sys\n"
+        f"sys.stdout.write(json.dumps({rows!r}))\n", encoding="utf-8")
+    return [sys.executable, "rows.py"]
+
+
+def test_command_data_source_goes_through_the_same_plan(tmp_path):
+    """type: command 和 csv 走同一份计划：字段表认得 command，命令给的行照样渲染模板。"""
+    conf = _minimal(tmp_path)
+    conf["categories"]["ingredients"]["data_source"] = {
+        "type": "command", "id_column": "enemy_id",
+        "command": _rows_command(tmp_path, [{"enemy_id（资产名）": "E_A", "visual": "slime"},
+                                            {"enemy_id（资产名）": "E_B", "visual": "bat"}])}
+    cfg = _write(tmp_path, conf)
+    report = check_config(cfg, tmp_path)
+    assert report.ok, report.errors
+    assert not any("不认识" in n for n in report.notes), report.notes
+
+    conf["categories"]["ingredients"]["prompt_template"] = "Icon of {color}."
+    report = check_config(_write(tmp_path, conf), tmp_path)
+    assert not report.ok and "color" in _messages(report)
+
+
+def test_command_failure_is_a_data_source_error(tmp_path):
+    conf = _minimal(tmp_path)
+    (tmp_path / "rows.py").write_text("import sys\nsys.exit('表不在')\n", encoding="utf-8")
+    conf["categories"]["ingredients"]["data_source"] = {
+        "type": "command", "id_column": "enemy_id", "command": [sys.executable, "rows.py"]}
+    report = check_config(_write(tmp_path, conf), tmp_path)
+    assert not report.ok
+    msg = _messages(report)
+    assert "ingredients" in msg and "数据源加载失败" in msg and "表不在" in msg
 
 # -------------------- 模板 --------------------
 

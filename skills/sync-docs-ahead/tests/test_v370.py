@@ -17,6 +17,8 @@ from test_collect_gap import gap, make_report, rewrite, feature, git_project, wr
     ("道具.csv 第2-6行 名称列", "道具.csv", 2, True),
     ("子目录/道具.csv 第 2 至 6 行 名称列", "子目录/道具.csv", 2, True),
     ("`规格.md` rev106:65；第二页.md:2", "规格.md", 65, False),
+    ("敌人表.html:57", "敌人表.html", 57, False),
+    ("子目录/表.HTML 第 3-5 行 名字", "子目录/表.HTML", 3, False),
 ])
 def test_version_and_range_sources(citation, file, line, csv):
     assert gap.source_ref(f"要求（{citation}）") == (file, line, csv)

@@ -197,7 +197,7 @@ KNOWN_FIELDS = {
         "aspect_ratio", "seed", "chain", "preset", "model", "image", "reference_paths",
     }),
     "data_source": frozenset({
-        "type", "path", "items", "id_column", "columns", "encoding", "filter",
+        "type", "path", "items", "command", "id_column", "columns", "encoding", "filter",
     }),
 }
 

@@ -264,6 +264,31 @@ def test_csv_anchor(citation, anchor):
     assert f"#{anchor}#" in gap.mint_key(f"要求（{citation}）")
 
 
+def test_html_anchor_is_the_physical_line(tmp_path):
+    """HTML 没有 Markdown 标题可借，锚点取文件物理行；文件里像标题的行（# 开头）也不当标题读。"""
+    (tmp_path / "表.html").write_text("<html>\n# 1 不是标题\n<script>\n\"名字\": \"甲\"\n", encoding="utf-8")
+    docs = gap.Documents(tmp_path)
+    assert gap.mint_key("要求（表.html:4）", docs).startswith("表#L4#")
+    assert gap.mint_key("要求（表.html 第 4 行 名字）", docs).startswith("表#L4#")
+
+
+def test_report_citing_html_passes_strict_check(tmp_path):
+    """以前只认 .md / .csv，HTML 出处会被判「出处无法解析」、键落成 unknown#L0。"""
+    path = make_report(tmp_path)
+    rewrite(path, "规格.md:1", "敌人表.html:57")
+    report = gap.inspect_report(path)
+    assert not any("出处无法解析" in p for p in report.problems), report.problems
+
+
+def test_html_design_input_is_fingerprinted_by_bytes(tmp_path):
+    """增量判据是文件字节的 SHA-256，不看扩展名：HTML 设计表和 md、csv 一样进版本快照。"""
+    (tmp_path / "表.html").write_bytes("<script>\n\"名字\": \"\\u003c甲\\u003e\"\n".encode("utf-8"))
+    revisions, problems = gap.document_revisions({"docs": ["*.html"]}, gap.Documents(tmp_path))
+    assert problems == []
+    assert revisions == [{"file": "表.html", "identity": "表",
+                          "sha256": gap.hashlib.sha256((tmp_path / "表.html").read_bytes()).hexdigest()}]
+
+
 def test_manifest_identity_docs_sheets_and_first_citation(tmp_path):
     write_manifest(tmp_path, sheets=[{"file": "子目录/表.csv", "node_token": "sheet-token", "revision": 7}])
     docs = gap.Documents(tmp_path)

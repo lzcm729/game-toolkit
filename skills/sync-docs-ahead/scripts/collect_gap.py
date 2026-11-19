@@ -272,7 +272,7 @@ def source_ref(requirement: str) -> tuple[str, int, bool]:
     # 只读第一个明确出处，范围以首行铸锚点；版本属于出处元数据，不属于文件名。
     version = r"(?:rev(?:ision(?:_id)?)?\s*[:=]?\s*\d+|v\d+(?:\.\d+)*)"
     match = re.fullmatch(
-        rf'\s*(.+?\.(md|csv))[`"”」]*\s*(?:(?:[（(]\s*{version}\s*[）)]|{version})\s*)?'
+        rf'\s*(.+?\.(md|csv|html))[`"”」]*\s*(?:(?:[（(]\s*{version}\s*[）)]|{version})\s*)?'
         r"(?:[:：]\s*(\d+)(?:\s*[-–—~～至]\s*(\d+))?|第\s*(\d+)(?:\s*[-–—~～至]\s*(\d+))?\s*行).*",
         first, re.I)
     if not match:
@@ -346,7 +346,9 @@ def mint_key(requirement: str, docs: Documents | None = None) -> str:
     entry = docs.entry(file)
     doc = entry.get("node_token") if entry else None
     doc = doc or PurePosixPath(posix(file)).stem
-    anchor = f"r{line}" if csv else docs.anchor(file, line)
+    # CSV 用表格行、HTML 用文件物理行（没有 Markdown 标题可借），Markdown 用最近的标题。
+    html = PurePosixPath(posix(file)).suffix.lower() == ".html"
+    anchor = f"r{line}" if csv else f"L{line}" if html else docs.anchor(file, line)
     digest = hashlib.sha1(normalized(text).encode("utf-8")).hexdigest()[:8]
     return f"{doc}#{anchor}#{digest}"
 

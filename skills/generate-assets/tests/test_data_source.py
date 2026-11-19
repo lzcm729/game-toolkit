@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -475,3 +477,188 @@ def test_csv_filter_is_string_comparison(tmp_path):
     _write_csv(tmp_path, "enemy.csv", "enemy_id,力量\nF_A,6\n")
     assert load_data_source(_csv_spec(filter={"力量": 6}), tmp_path) == []
     assert len(load_data_source(_csv_spec(filter={"力量": "6"}), tmp_path)) == 1
+
+
+# -------------------- command：项目自己的命令打印行 --------------------
+#
+# 测试里的命令都是 [sys.executable, 一段写在 tmp 里的脚本]：不依赖 PATH 里有没有
+# python、叫什么名字。脚本用 stdout.buffer 写 UTF-8 字节 —— Windows 上 print 往管道
+# 写的是系统代码页，那是 _load_command 要报清楚的另一种情况（见编码那条）。
+
+
+def _rows_script(tmp_path, rel: str, body: str) -> str:
+    """在 tmp 里写一个打印行的脚本，返回相对 tmp_path 的路径（命令在工程根下跑）。"""
+    p = tmp_path / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(
+        "import json, sys\n"
+        "def emit(obj):\n"
+        "    sys.stdout.buffer.write(json.dumps(obj, ensure_ascii=False).encode('utf-8'))\n"
+        + body,
+        encoding="utf-8",
+    )
+    return rel
+
+
+def _cmd_spec(script: str, *args: str, **extra) -> dict:
+    spec = {"type": "command", "command": [sys.executable, script, *args],
+            "id_column": "enemy_id"}
+    spec.update(extra)
+    return spec
+
+
+def test_command_rows_follow_csv_rules(tmp_path):
+    """行之后和 csv 同一套：id 列前缀匹配、columns 加别名、原列名保留、值是字符串。"""
+    script = _rows_script(tmp_path, "tools/rows.py", (
+        "emit([{'enemy_id（资产文件名）': 'E_Slime', '名字': '史莱姆 <小> & 软', '编号': '001'},\n"
+        "      {'enemy_id（资产文件名）': 'E_Bat', '名字': '蝙蝠', '编号': '002'}])\n"))
+    items = load_data_source(_cmd_spec(script, columns={"名字": "name"}), tmp_path)
+    assert [it["id"] for it in items] == ["E_Slime", "E_Bat"]
+    assert items[0]["name"] == "史莱姆 <小> & 软"         # UTF-8 中文和 <>& 原样到达
+    assert items[0]["名字"] == items[0]["name"]           # 别名不顶掉原列名
+    assert items[0]["编号"] == "001"                       # 前导零还在
+
+
+def test_command_runs_in_project_root_with_relative_args(tmp_path):
+    """工作目录是工程根：参数里的相对路径、脚本自己读的相对路径都按工程根算。"""
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "ids.txt").write_text("A\nB\n", encoding="utf-8")
+    script = _rows_script(tmp_path, "tools/rows.py", (
+        "ids = open(sys.argv[1], encoding='utf-8').read().split()\n"
+        "emit([{'enemy_id': i} for i in ids])\n"))
+    items = load_data_source(_cmd_spec(script, "data/ids.txt"), tmp_path)
+    assert [it["id"] for it in items] == ["A", "B"]
+
+
+def test_command_is_run_without_shell_and_without_stdin(tmp_path, monkeypatch):
+    """参数数组原样交给系统、不经 shell；标准输入是空的，命令等输入的话校验会卡住。"""
+    import data_source
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        seen["argv"], seen["kwargs"] = argv, kwargs
+        return subprocess.CompletedProcess(argv, 0, stdout=b'[{"enemy_id": "A"}]', stderr=b"")
+
+    monkeypatch.setattr(data_source.subprocess, "run", fake_run)
+    spec = {"type": "command", "command": ["tool", "a b", "$HOME", "*.csv"], "id_column": "enemy_id"}
+    assert [it["id"] for it in load_data_source(spec, tmp_path)] == ["A"]
+    assert seen["argv"] == ["tool", "a b", "$HOME", "*.csv"]     # 空格、$、* 都不展开
+    assert not seen["kwargs"].get("shell")
+    assert seen["kwargs"]["stdin"] == subprocess.DEVNULL
+    assert Path(seen["kwargs"]["cwd"]) == tmp_path
+
+
+def test_command_missing_keys_become_empty_and_blank_rows_skip(tmp_path):
+    """列的集合是所有行出现过的键；缺的键补空串（csv 的短行），全空的行跳过。"""
+    script = _rows_script(tmp_path, "rows.py", (
+        "emit([{'enemy_id': 'A', '名字': '甲'}, {'enemy_id': '', '名字': ''},\n"
+        "      {'enemy_id': 'B', '稀有度': '稀有'}])\n"))
+    items = load_data_source(_cmd_spec(script), tmp_path)
+    assert [it["id"] for it in items] == ["A", "B"]
+    assert items[0]["稀有度"] == "" and items[1]["名字"] == ""
+
+
+def test_command_filter_still_works(tmp_path):
+    script = _rows_script(tmp_path, "rows.py",
+                          "emit([{'enemy_id': 'A', 'r': '普通'}, {'enemy_id': 'B', 'r': '稀有'}])\n")
+    items = load_data_source(_cmd_spec(script, filter={"r": "稀有"}), tmp_path)
+    assert [it["id"] for it in items] == ["B"]
+
+
+def test_command_empty_array_is_no_items(tmp_path):
+    script = _rows_script(tmp_path, "rows.py", "emit([])\n")
+    assert load_data_source(_cmd_spec(script), tmp_path) == []
+
+
+def test_command_empty_id_reports_entry_number(tmp_path):
+    script = _rows_script(tmp_path, "rows.py",
+                          "emit([{'enemy_id': 'A', 'x': '1'}, {'enemy_id': ' ', 'x': '2'}])\n")
+    with pytest.raises(ValueError) as ei:
+        load_data_source(_cmd_spec(script), tmp_path)
+    msg = str(ei.value)
+    assert "第 2 条" in msg and "enemy_id" in msg
+
+
+def test_command_missing_id_column_lists_columns(tmp_path):
+    script = _rows_script(tmp_path, "rows.py", "emit([{'fid': 'A', '名字': '甲'}])\n")
+    with pytest.raises(ValueError) as ei:
+        load_data_source(_cmd_spec(script), tmp_path)
+    msg = str(ei.value)
+    assert "enemy_id" in msg and "fid" in msg and "名字" in msg
+
+
+def test_command_nonzero_exit_reports_code_and_stderr(tmp_path):
+    script = _rows_script(tmp_path, "rows.py",
+                          "sys.stderr.write('表文件不存在：x.html\\n')\nsys.exit(3)\n")
+    with pytest.raises(ValueError) as ei:
+        load_data_source(_cmd_spec(script), tmp_path)
+    msg = str(ei.value)
+    assert "退出码 3" in msg and "表文件不存在：x.html" in msg
+    assert "rows.py" in msg                              # 命令本身也在，能照着重跑
+
+
+def test_command_program_not_found(tmp_path):
+    spec = {"type": "command", "command": ["no-such-program-gt-test"], "id_column": "enemy_id"}
+    with pytest.raises(ValueError) as ei:
+        load_data_source(spec, tmp_path)
+    assert "找不到程序" in str(ei.value) and "no-such-program-gt-test" in str(ei.value)
+
+
+@pytest.mark.parametrize("body,expect", [
+    ("print('loading...')\n", "不是合法的 JSON"),                     # 日志写进了 stdout
+    ("pass\n", "是空的"),
+    ("emit({'enemy_id': 'A'})\n", "顶层是对象"),
+    ("emit([['A']])\n", "第 1 条应是对象"),
+    ("emit([{'enemy_id': 'A', 'hp': 6}])\n", "'hp' 应是字符串"),
+    ("emit([{'enemy_id': 'A', 'x': None}])\n", "实际是null"),
+])
+def test_command_output_shape_errors(tmp_path, body, expect):
+    script = _rows_script(tmp_path, "rows.py", body)
+    with pytest.raises(ValueError) as ei:
+        load_data_source(_cmd_spec(script), tmp_path)
+    assert expect in str(ei.value)
+
+
+def test_command_duplicate_keys_in_one_row_raise(tmp_path):
+    """JSON 允许重复键、解析时静默留后一个 —— 和 csv 的重复表头一样得拒绝。"""
+    exact = _rows_script(tmp_path, "a.py",
+                         "sys.stdout.write('[{\"enemy_id\": \"A\", \"x\": \"1\", \"x\": \"2\"}]')\n")
+    spaced = _rows_script(tmp_path, "b.py",
+                          "sys.stdout.write('[{\"enemy_id\": \"A\", \"x\": \"1\", \" x \": \"2\"}]')\n")
+    for script in (exact, spaced):
+        with pytest.raises(ValueError) as ei:
+            load_data_source(_cmd_spec(script), tmp_path)
+        assert "第 1 条" in str(ei.value) and "'x'" in str(ei.value)
+
+
+def test_command_output_encoding(tmp_path):
+    """输出不是 UTF-8 时说清楚怎么办；确实是别的编码就用 encoding 指明。"""
+    script = _rows_script(tmp_path, "rows.py",
+                          "sys.stdout.buffer.write('[{\"enemy_id\": \"史莱姆\"}]'.encode('gbk'))\n")
+    with pytest.raises(ValueError) as ei:
+        load_data_source(_cmd_spec(script), tmp_path)
+    assert "ensure_ascii" in str(ei.value)
+    items = load_data_source(_cmd_spec(script, encoding="gbk"), tmp_path)
+    assert items[0]["id"] == "史莱姆"
+
+
+@pytest.mark.parametrize("command,expect", [
+    (None, "必须设 'command'"),
+    ("python tools/rows.py", "参数数组"),
+    ([], "非空的参数数组"),
+    (["python", 3], "第 2 个参数"),
+])
+def test_command_spec_errors(tmp_path, command, expect):
+    spec = {"type": "command", "id_column": "enemy_id"}
+    if command is not None:
+        spec["command"] = command
+    with pytest.raises(ValueError) as ei:
+        load_data_source(spec, tmp_path)
+    assert expect in str(ei.value)
+
+
+def test_command_requires_id_column(tmp_path):
+    script = _rows_script(tmp_path, "rows.py", "emit([{'enemy_id': 'A'}])\n")
+    with pytest.raises(ValueError) as ei:
+        load_data_source({"type": "command", "command": [sys.executable, script]}, tmp_path)
+    assert "id_column" in str(ei.value)

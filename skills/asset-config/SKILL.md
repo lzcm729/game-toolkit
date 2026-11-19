@@ -143,7 +143,7 @@ backend: laozhang
 | `project_root` | 可推断 | config 就在工程根（和 `project.godot` / `*.uproject` 同一层）就**不写** —— 探测找到的就是它；写了等于和项目环境声明各存一份，config 挪个位置 `.` 还会指错。config 在子目录时才写相对路径 |
 | `item_overrides` | 可推断 → 确认 | 数据源里有没有 `model` / `aspect_ratio` / `seed` / `image` 列？有就**必须**写，不写会被阻止。见下方「数据源的列可能意外控制生成」 |
 | `output_root` | 可推断 → 确认 | 见下方「输出目录不只是挑个文件夹」 |
-| `data_source` | 可推断 → 确认 | 扫到的 CSV/JSON。**哪份代表待生成资源必须人确认** —— 项目里的表可能有十几张 |
+| `data_source` | 可推断 → 确认 | 扫到的 CSV/JSON。**哪份代表待生成资源必须人确认** —— 项目里的表可能有十几张。表是别的格式（嵌在 HTML 里、要从工具导出）时用 `type: command`，由项目自己的命令把行打印成 JSON（约定见 generate-assets 的 `examples/README.md`）；项目还没有这样的命令就问人，别自己另存一份 CSV 副本 |
 | 数据源的 id 列 | **必须询问** | 你能报「哪些列唯一且无空值」，选哪列是人的决定 |
 | `backend` | **必须询问** | 取决于用户装没装 image-gen、愿不愿用插件自带的 laozhang |
 | `model` / `chain` | **必须询问** | 依赖 `backend`，见上面的顺序依赖 |

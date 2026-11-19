@@ -124,7 +124,7 @@ generate-assets/
 │   ├── asset_context.py                # 上下文解析：定位配置 / 工程根 / 输出根 / 适配器 / 后端
 │   ├── asset_plan.py                   # 生成计划：数据源 → prompt → 文件名 → 落盘位置
 │   ├── asset_manifest.py               # 生成记录：每张图用什么请求生成的，配置改了哪些过期
-│   ├── data_source.py                  # 数据源加载（json_dict / json_list / inline / csv）+ filter
+│   ├── data_source.py                  # 数据源加载（json_dict / json_list / inline / csv / command）+ filter
 │   ├── prompt_render.py                # 模板 format + derived_fields mini DSL
 │   ├── engine_adapter.py               # 工程探测 / 路径前缀解析 / 导入提示（三者独立）
 │   ├── image_backend.py                # 后端注册表与能力声明
@@ -168,6 +168,10 @@ categories:
 | `json_dict` | JSON 顶层 dict，**key 当 id** | `enemy-stats.json` |
 | `json_list` | JSON 顶层 list，每个 element 必含 `id` | `recipe-defs.json` |
 | `inline` | yaml 内 `items` 字段，与 json_dict 同语义 | 适合 5-10 个静态条目 |
+| `csv` | 策划表，`id_column` 指定哪列当 id，`columns` 加别名 | `docs/design/敌人表.csv` |
+| `command` | 项目自己的命令打印 JSON 行，之后同 csv | 表嵌在 HTML 里、要从别的工具导出 |
+
+`command` 的命令也会在 `check` 时运行，应当只读、跑得快；约定见 `examples/README.md`。
 
 `filter` 支持 `field_len: N`（数组长度）+ `field: value`（值相等），v1 只这俩。
 
