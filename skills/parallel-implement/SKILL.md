@@ -51,7 +51,7 @@ description: |
 ```
 Phase 0: 生成实现清单
 Phase 1: 基础变更（main 分支）
-Phase 2: 创建 Worktrees
+Phase 2: 准备 Worktrees（本机有常驻池先用池）
 Phase 3: 并行实现（单 Team + 角色间直接通信）
 Phase 4: 顺序合并（merge → 构建检查 → commit）
 Phase 5: 清理（worktree + branch + Team）
@@ -116,7 +116,29 @@ Phase 5: 清理（worktree + branch + Team）
 
 ---
 
-## Phase 2: 创建 Worktrees
+## Phase 2: 准备 Worktrees
+
+### 先看本机有没有常驻工作区池
+
+有的项目在本机常驻一组 worktree（下称常驻池）：已经检出、编过，各路开工时认领一个、在里面切出本路分支，
+交回后释放，不新建也不删除。引擎项目一份完整检出动辄几十 GB，第一次全量编译要几分钟到几十分钟，
+常驻池省的就是这两样；有的还替每个池分好了端口这类同时跑会互相打架的本机资源。
+池是本机的东西，通常不进仓库，同一个项目换一台机器可能就没有。
+
+**怎么判断有没有**：项目说明（CLAUDE.md、AGENTS.md 等）或这台机器上给这个项目留的记忆里，
+写了池的位置和认领、释放的方法，就算有。`git worktree list` 里看到一组像池的常驻 worktree、
+却找不到写明的用法时，问用户，不要猜着去用。
+
+**有池就用池**，不 `git worktree add`：
+- 每个系统认领一个空闲池，用池自己的认领方法从 Phase 1 之后的 HEAD 切出本路分支。
+- 认领前看池的占用记录和工作区状态：被别的会话占着、或有未提交改动，就换一个，不清别人的东西。
+- 空闲池不够：减少同批系统数、等前一路交回释放，或问用户；不要另建 worktree 凑数。
+- 池是另一份检出：主工作区里不进仓库的本机脚本，池里没有。
+  给 agent 的命令写主工作区里的绝对路径，再用参数指向池。
+- 下文的 `../wt-{系统名}` 一律换成认领到的池路径；依赖准备照下面的判据做（池通常已就绪，
+  构建检查命令能跑就跳过）；收尾按 Phase 5「用了常驻池」那条。
+
+**没有池**，照下面新建：
 
 ```bash
 # worktree 目录约定：项目上级目录下
@@ -302,7 +324,12 @@ cd {主项目} && git merge {分支名} --no-edit
 
 1. 向所有 agent 发送 `shutdown_request`
 2. `TeamDelete`
-3. 清理 worktree —— **先查脏状态，再删**：
+3. 清理 worktree。
+
+   **用了常驻池**：池不删。确认本路已合并，再用池自己的方法释放。池里还检出着本路分支时
+   `git branch -d` 会拒绝（分支正被检出），这是正常的：等池被下一路认领切走后再删，或按项目习惯留着。
+
+   **新建的 worktree**：**先查脏状态，再删**：
 ```bash
 git -C {worktree 路径} status --porcelain     # 非空就停：里面有没提交的东西
 git worktree remove {worktree 路径}            # 脏了会拒绝，这正是要的；别用 rm -rf 绕过
@@ -327,7 +354,7 @@ git branch -d {分支名}                          # 没合并也会拒绝，同
 ## 中断恢复
 
 1. 读取 `implementation-checklist.md` 或 `WORKPLAN.md` 检查进度
-2. `git worktree list` 检查现有 worktrees
+2. `git worktree list` 检查现有 worktrees；用了常驻池的，再看池的占用记录，找出本批认领的是哪几个
 3. 对每个 worktree `git log --oneline -5` 和 `git status --short` 了解状态
 4. 检查活跃 Team（`~/.claude/teams/`）
 5. 从中断点继续。**「有变更」不等于「任务已完成」** —— agent 写到一半被中断时，
@@ -356,7 +383,7 @@ git branch -d {分支名}                          # 没合并也会拒绝，同
 
 ## 约束
 
-- Phase 1 必须在创建 worktree 前完成
+- Phase 1 必须在准备 worktree（新建或认领常驻池）前完成
 - 合并必须逐个进行，不可批量
 - 遵循 CLAUDE.md 的 agent 分工规则（各角色的代码范围边界）
 - 每个角色只修改自己被允许的目录，不越界
