@@ -9,10 +9,17 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 import hashlib
 import json
+import os
+from queue import Empty, Queue
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import shutil
+import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
+from threading import Thread
+from time import monotonic
 import unicodedata
 
 import yaml
@@ -21,6 +28,8 @@ STATUSES = ("✅ Implemented", "⚠️ Partial", "❌ Missing", "🔄 Divergent"
 SUMMARY_KEYS = ("Total features", *STATUSES, "Inspectable", "Coverage of inspected")
 FEATURE_HEADER = ["#", "Design Requirement", "Status", "Code Reference", "Notes"]
 SKIP = {"SUMMARY.md", "TRANSITIONS.md", "回填清单.md"}
+COMMAND_TIMEOUT = 60
+COMMAND_OUTPUT_LIMIT = 8 * 1024 * 1024
 
 
 def table_cells(line: str) -> list[str]:
@@ -266,22 +275,28 @@ def normalized(text: str) -> str:
                    and unicodedata.category(c)[0] not in "NPSZ")
 
 
-def source_ref(requirement: str) -> tuple[str, int, bool]:
+def source_details(requirement: str) -> tuple[str, int, int, bool, str]:
     _, citation = split_requirement(requirement)
     first = re.split("[；;]", citation, maxsplit=1)[0]
-    # 只读第一个明确出处，范围以首行铸锚点；版本属于出处元数据，不属于文件名。
+    # 只读第一个明确出处。缺省锚点仍用首行，项目地址接收完整范围。
     version = r"(?:rev(?:ision(?:_id)?)?\s*[:=]?\s*\d+|v\d+(?:\.\d+)*)"
     match = re.fullmatch(
         rf'\s*(.+?\.(md|csv|html))[`"”」]*\s*(?:(?:[（(]\s*{version}\s*[）)]|{version})\s*)?'
-        r"(?:[:：]\s*(\d+)(?:\s*[-–—~～至]\s*(\d+))?|第\s*(\d+)(?:\s*[-–—~～至]\s*(\d+))?\s*行).*",
+        r"(?:[:：]\s*(\d+)(?:\s*[-–—~～至]\s*(\d+))?|第\s*(\d+)(?:\s*[-–—~～至]\s*(\d+))?\s*行)(.*)",
         first, re.I)
     if not match:
-        return "unknown", 0, False
-    file, ext, md_line, md_end, csv_line, csv_end = match.groups()
-    start, end = int(md_line or csv_line), md_end or csv_end
-    if start < 1 or end and int(end) < start:
-        return "unknown", 0, False
-    return file.strip(" `\"“”「」"), start, ext.lower() == "csv"
+        return "unknown", 0, 0, False, ""
+    file, ext, md_line, md_end, csv_line, csv_end, detail = match.groups()
+    start = int(md_line or csv_line)
+    end = int(md_end or csv_end or start)
+    if start < 1 or end < start:
+        return "unknown", 0, 0, False, ""
+    return file.strip(" `\"“”「」"), start, end, ext.lower() == "csv", detail.strip()
+
+
+def source_ref(requirement: str) -> tuple[str, int, bool]:
+    file, line, _, csv, _ = source_details(requirement)
+    return file, line, csv
 
 
 def posix(path: str) -> str:
@@ -293,6 +308,10 @@ class Documents:
 
     def __init__(self, root: Path | None = None, manifest_path: Path | None = None):
         self.root = root
+        self.key_files: dict = {}
+        self.key_ranges: dict = {}
+        self.key_inputs: dict | None = None
+        self.project_docs_path: str | None = None
         manifest_path = manifest_path or (root / "_manifest.json" if root else None)
         self.manifest = read_json(manifest_path) if manifest_path and manifest_path.exists() else {}
         # 内嵌表（docx 里的 <sheet>）也有 file 与 revision，漏了它们会让整个系统因「缺少版本」永远重跑。
@@ -306,6 +325,21 @@ class Documents:
         file = posix(file)
         exact = next((e for e in self.entries if posix(e["file"]) == file), None)
         return exact or next((e for e in self.entries if PurePosixPath(posix(e["file"])).name == PurePosixPath(file).name), None)
+
+    def project_key_path(self, file: str) -> str | None:
+        if not self.key_files:
+            return None
+        file = posix(file)
+        if self.project_docs_path and file.startswith(self.project_docs_path + "/"):
+            file = file[len(self.project_docs_path) + 1:]
+        if (self.root / file).is_file():
+            return file if file in self.key_files else None
+        paths = (path.relative_to(self.root).as_posix() for path in self.files)
+        candidates = [path for path in paths if path.endswith("/" + file)]
+        return candidates[0] if len(candidates) == 1 and candidates[0] in self.key_files else None
+
+    def project_key_file(self, file: str) -> dict | None:
+        return self.key_files.get(self.project_key_path(file))
 
     def anchor(self, file: str, line: int) -> str:
         if not self.root or line < 1:
@@ -339,18 +373,43 @@ class Documents:
         return next((anchor for number, anchor in reversed(self.headings[path]) if number <= line), "L0")
 
 
-def mint_key(requirement: str, docs: Documents | None = None) -> str:
-    docs = docs or Documents()
-    text, _ = split_requirement(requirement)
-    file, line, csv = source_ref(requirement)
+def project_anchor(file: str, line: int, end_line: int, docs: Documents) -> str | None:
+    supplied = docs.project_key_file(file)
+    if supplied is None:
+        return None
+    if line != end_line:
+        result = docs.key_ranges.get((file, line, end_line), {})
+        anchor = result.get("anchor")
+        reason = result.get("reason", "命令没有提供该范围的稳定地址") if anchor is None else None
+    else:
+        anchor = supplied["anchors"].get(str(line))
+        reason = supplied.get("ambiguous", {}).get(str(line))
+    if reason:
+        location = f"{file}:{line}" + (f"-{end_line}" if line != end_line else "")
+        raise ValueError(f"要求出处 {location} 无法唯一定位：{reason}")
+    return f"{supplied['identity']}#{anchor}" if anchor is not None else None
+
+
+def key_prefix(file: str, line: int, csv: bool, docs: Documents) -> str:
+    if prefix := project_anchor(file, line, line, docs):
+        return prefix
     entry = docs.entry(file)
-    doc = entry.get("node_token") if entry else None
-    doc = doc or PurePosixPath(posix(file)).stem
-    # CSV 用表格行、HTML 用文件物理行（没有 Markdown 标题可借），Markdown 用最近的标题。
+    doc = (entry or {}).get("node_token") or PurePosixPath(posix(file)).stem
     html = PurePosixPath(posix(file)).suffix.lower() == ".html"
     anchor = f"r{line}" if csv else f"L{line}" if html else docs.anchor(file, line)
+    return f"{doc}#{anchor}"
+
+
+def requirement_key(requirement: str, docs: Documents) -> tuple[str, bool]:
+    text, _ = split_requirement(requirement)
     digest = hashlib.sha1(normalized(text).encode("utf-8")).hexdigest()[:8]
-    return f"{doc}#{anchor}#{digest}"
+    file, line, end_line, csv, _ = source_details(requirement)
+    stable = project_anchor(file, line, end_line, docs)
+    return f"{stable or key_prefix(file, line, csv, docs)}#{digest}", stable is not None
+
+
+def mint_key(requirement: str, docs: Documents | None = None) -> str:
+    return requirement_key(requirement, docs or Documents())[0]
 
 
 def display_path(path: Path | None, root: Path | None) -> str | None:
@@ -400,9 +459,10 @@ def report_data(path: Path, docs: Documents, use_stamped: bool = False) -> dict:
     for cells in table_rows(section(lines, "### Features"))[1:]:
         if len(cells) not in (5, 6):
             continue
-        rows.append({"#": cells[0], "key": cells[5] if use_stamped and len(cells) == 6 else mint_key(cells[1], docs),
-                     "status": cells[2], "requirement": cells[1][:80],
-                     "match_text": normalized(split_requirement(cells[1])[0])})
+        key, stable = (cells[5], False) if use_stamped and len(cells) == 6 else requirement_key(cells[1], docs)
+        rows.append({"#": cells[0], "key": key, "status": cells[2], "requirement": cells[1][:80],
+                     "match_text": normalized(split_requirement(cells[1])[0]),
+                     **({"stable_address": True} if stable else {})})
     mechanics = table_rows(section(lines, "### Code-only mechanics"))
     mechanism_column = mechanics[0].index("机制") if mechanics and "机制" in mechanics[0] else 0
     reference_column = mechanics[0].index("code_ref") if mechanics and "code_ref" in mechanics[0] else None
@@ -413,6 +473,41 @@ def report_data(path: Path, docs: Documents, use_stamped: bool = False) -> dict:
             for row in mechanics[1:] if len(row) > mechanism_column],
             "code_only_present": "### Code-only mechanics" in lines,
             "carried_from": carried[1] if carried else None}
+
+
+def baseline_sources(directory: Path, systems: dict) -> tuple[list[tuple[str, int]], list[dict]]:
+    indexes, sources = [], []
+    for name, system in systems.items():
+        path = directory / (name + ".md")
+        lines = path.read_text(encoding="utf-8-sig").splitlines() if path.is_file() else []
+        grouped = {}
+        for cells in table_rows(section(lines, "### Features"))[1:]:
+            if len(cells) in (5, 6):
+                grouped.setdefault(cells[0], []).append(cells[1])
+        for i, row in enumerate(system["rows"]):
+            old_text = row.get("match_text")
+            candidates = []
+            for text in grouped.get(str(row["#"]), []):
+                if ((old_text is None and text[:80] == row["requirement"])
+                        or (old_text is not None and normalized(split_requirement(text)[0]) == old_text)):
+                    candidates.append(text)
+            # A truncated RUN display string may contain no citation. Use only verified same-run text.
+            file, line, end_line, _, detail = source_details(candidates[0] if len(candidates) == 1 else row["requirement"])
+            indexes.append((name, i))
+            sources.append({"key": row["key"], "file": file, "line": line, "end_line": end_line, "detail": detail})
+    return indexes, sources
+
+
+def current_range_sources(paths: list[Path]) -> list[tuple[str, int, int]]:
+    sources = {}
+    for path in paths:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+        for cells in table_rows(section(lines, "### Features"))[1:]:
+            if len(cells) in (5, 6):
+                file, line, end_line, _, _ = source_details(cells[1])
+                if line != end_line:
+                    sources[file, line, end_line] = None
+    return list(sources)
 
 
 def load_baseline(directory: Path, docs: Documents) -> dict:
@@ -465,18 +560,55 @@ def load_baseline(directory: Path, docs: Documents) -> dict:
     return {"systems": systems}
 
 
-def match_rows(current: list[dict], baseline: list[dict], threshold: float = .6) -> list[tuple[dict | None, dict | None, int]]:
-    """同键 → 同 doc/h8 唯一漂移 → 同 doc/anchor 相似度 → 剩余；每行只用一次。
+def requirement_similarity(row: dict, old: dict) -> float:
+    def text(item):
+        return item.get("match_text", normalized(split_requirement(item["requirement"])[0]))
 
-    漂移的标记为 4，保留既有 1/2/3 的接口含义；执行顺序并非标记数值顺序。
+    return SequenceMatcher(None, text(old), text(row)).ratio()
+
+
+def match_rows(current: list[dict], baseline: list[dict], threshold: float = .6,
+               migrations: dict | None = None) -> list[tuple[dict | None, dict | None, int]]:
+    """原键相同 → 项目迁移 → 同 doc/h8 漂移 → 同 doc/anchor 改写 → 剩余。
+
+    1/2/3/4 保留原含义，5 是迁移同摘要，6 是迁移且改写。
     """
     used_current, used_baseline, matches = set(), set(), []
+    migrations = migrations or {}
+    pending = {i for i, result in migrations.items() if "reason" in result}
     for ci, row in enumerate(current):
-        bi = next((i for i, old in enumerate(baseline) if i not in used_baseline and old["key"] == row["key"]), None)
+        bi = next((i for i, old in enumerate(baseline)
+                   if i not in used_baseline and i not in pending and old["key"] == row["key"]), None)
         if bi is not None:
             used_current.add(ci)
             used_baseline.add(bi)
             matches.append((row, baseline[bi], 1))
+
+    # Migrations compare only at the declared destination, and require a unique pair in both directions.
+    # An ambiguous same-h8 pair must not fall through to weaker matching.
+    blocked_current, blocked_baseline = set(), set()
+    targets = {i: result["prefix"] for i, result in migrations.items() if "prefix" in result}
+    available = [(ci, bi) for ci, row in enumerate(current) if ci not in used_current
+                 for bi, prefix in targets.items() if bi not in used_baseline and row["key"].rpartition("#")[0] == prefix]
+    exact = [(ci, bi) for ci, bi in available
+             if current[ci]["key"].rpartition("#")[2] == baseline[bi]["key"].rpartition("#")[2]]
+    for level in (5, 6):
+        pairs = exact if level == 5 else [
+            (ci, bi) for ci, bi in available
+            if ci not in used_current | blocked_current and bi not in used_baseline | blocked_baseline
+            and requirement_similarity(current[ci], baseline[bi]) >= threshold
+        ]
+        current_counts = Counter(ci for ci, _ in pairs)
+        baseline_counts = Counter(bi for _, bi in pairs)
+        for ci, bi in pairs:
+            if current_counts[ci] == baseline_counts[bi] == 1:
+                used_current.add(ci)
+                used_baseline.add(bi)
+                matches.append((current[ci], baseline[bi], level))
+            else:
+                blocked_current.add(ci)
+                blocked_baseline.add(bi)
+
     def identities(rows, used):
         groups = {}
         for i, row in enumerate(rows):
@@ -484,24 +616,25 @@ def match_rows(current: list[dict], baseline: list[dict], threshold: float = .6)
             if i not in used and doc != "unknown":
                 groups.setdefault((doc, digest), []).append(i)
         return groups
-    current_groups = identities(current, used_current)
-    baseline_groups = identities(baseline, used_baseline)
+    current_groups = identities(current, used_current | blocked_current)
+    baseline_groups = identities(baseline, used_baseline | migrations.keys())
     for identity, candidates in current_groups.items():
         previous = baseline_groups.get(identity, [])
         if len(candidates) == len(previous) == 1:
             ci, bi = candidates[0], previous[0]
+            if current[ci].get("stable_address") and baseline[bi].get("stable_address"):
+                continue
             used_current.add(ci)
             used_baseline.add(bi)
             matches.append((current[ci], baseline[bi], 4))
     candidates = []
     for ci, row in enumerate(current):
-        if ci in used_current:
+        if ci in used_current or ci in blocked_current:
             continue
         for bi, old in enumerate(baseline):
-            if bi in used_baseline or row["key"].rsplit("#", 1)[0] != old["key"].rsplit("#", 1)[0]:
+            if bi in used_baseline or bi in migrations or row["key"].rsplit("#", 1)[0] != old["key"].rsplit("#", 1)[0]:
                 continue
-            ratio = SequenceMatcher(None, old.get("match_text", normalized(split_requirement(old["requirement"])[0])),
-                                    row.get("match_text", normalized(split_requirement(row["requirement"])[0]))).ratio()
+            ratio = requirement_similarity(row, old)
             if ratio >= threshold:
                 candidates.append((-ratio, ci, bi))
     for _, ci, bi in sorted(candidates):
@@ -528,22 +661,37 @@ def code_only_entries(data: dict) -> list[dict]:
 
 
 def transitions_text(current: dict, baseline: dict, baseline_dir: Path, threshold: float = .6,
-                     root: Path | None = None) -> tuple[str, list[str]]:
+                     root: Path | None = None, migrations: dict | None = None) -> tuple[str, list[str]]:
     lines = ["# 基线迁移", "", f"基线：{display_path(baseline_dir, root)}", "",
              "匹配顺序：完全同键 → 同文档同 h8 唯一锚点漂移 → 同文档同锚点措辞改写 → 新增／消失。",
              "改写与锚点漂移独立计数，可同时计入状态变化；只有一级同键同状态计未变。", ""]
     notices, carried, totals = [], [], Counter()
+    if migrations is not None:
+        lines[4] = "匹配顺序：项目明确待核优先 → 原键相同 → 项目迁移（同 h8，再试唯一改写）→ 其余漂移与改写 → 新增／消失。"
     for name in sorted(current.keys() | baseline.keys()):
         now, old = current.get(name, {}), baseline.get(name, {})
         counts, changed = Counter(), []
-        for row, previous, level in match_rows(now.get("rows", []), old.get("rows", []), threshold):
+        old_rows = old.get("rows", [])
+        system_migrations = (migrations or {}).get(name, {})
+        by_row = {id(old_rows[i]): result for i, result in system_migrations.items()}
+        pending = []
+        for row, previous, level in match_rows(now.get("rows", []), old_rows, threshold, system_migrations):
             totals[f"level{level}"] += 1
             if previous is None:
                 counts["新增"] += 1
             elif row is None:
-                counts["消失"] += 1
+                result = by_row.get(id(previous))
+                if result is None:
+                    counts["消失"] += 1
+                else:
+                    counts["待核"] += 1
+                    reason = result.get("reason") or f"迁移地址 {result['prefix']} 缺少唯一可匹配的本轮行"
+                    pending.append(f"| {md_cell(previous['#'])} | {md_cell(previous['key'])} | {md_cell(reason)} |")
+                    continue
             else:
-                if level == 2:
+                if level in (5, 6):
+                    counts["要求键迁移"] += 1
+                if level in (2, 6):
                     counts["改写"] += 1
                 elif level == 4:
                     counts["锚点漂移"] += 1
@@ -559,12 +707,17 @@ def transitions_text(current: dict, baseline: dict, baseline_dir: Path, threshol
             changed.append("| " + " | ".join(map(md_cell, [display["key"], display["requirement"],
                            f"{previous['status'] if previous else '—'} → {row['status'] if row else '—'}",
                            f"锚点漂移（{previous['key']} → {row['key']}）" if level == 4
-                           else {1: "①", 2: "② 措辞改写", 3: "③"}[level]])) + " |")
+                           else f"{'要求键迁移并改写' if level == 6 else '要求键迁移'}（{previous['key']} → {row['key']}）"
+                           if level in (5, 6) else {1: "①", 2: "② 措辞改写", 3: "③"}[level]])) + " |")
         totals.update(counts)
-        subtotal = "／".join(f"{key} {counts[key]}" for key in TRANSITION_COUNTS)
+        categories = TRANSITION_COUNTS + (("要求键迁移", "待核") if migrations is not None else ())
+        subtotal = "／".join(f"{key} {counts[key]}" for key in categories)
         notices.append(f"{name}：{subtotal}")
         lines += [f"## {name}", "", subtotal, "", "| 键 | 要求 | 基线状态 → 本轮状态 | 匹配级 |", "|---|---|---|---|", *changed, "",
-                  "### Code-only mechanics", ""]
+                 ]
+        if pending:
+            lines += ["### 要求键迁移待核", "", "| 行 | 保留的旧键 | 原因 |", "|---|---|---|", *pending, ""]
+        lines += ["### Code-only mechanics", ""]
         if not old.get("code_only_present", False):
             lines.append("基线报告没有该节，无法确认机制新增／消失。")
         elif not now.get("code_only_present", False):
@@ -589,6 +742,8 @@ def transitions_text(current: dict, baseline: dict, baseline_dir: Path, threshol
     stability = f"{100 * totals['level1'] / total_rows:.1f}%" if total_rows else "不适用（基线总行数为 0）"
     total = ("合计：" + "／".join(f"{key} {totals[key]}" for key in TRANSITION_COUNTS)
              + f"；稳定率 {stability}（一级 {totals['level1']} ÷ 基线 {total_rows}）；锚点漂移找回 {totals['level4']}，二级改写 {totals['level2']}，新增 {totals['新增']}，消失 {totals['消失']}")
+    if migrations is not None:
+        total += f"；要求键迁移 {totals['要求键迁移']}，待核 {totals['待核']}"
     lines += ["## 沿用基线的系统", "", *(carried or ["无。"]), "", total]
     return "\n".join(lines) + "\n", notices + [total]
 
@@ -636,7 +791,259 @@ def load_config(path: Path | None) -> dict:
         if key in config and (not isinstance(config[key], str) or not config[key].strip()
                               or PureWindowsPath(config[key]).drive or PurePosixPath(posix(config[key])).is_absolute()):
             raise ValueError(f"{key} 须为相对工程根的路径")
+    if "requirement_keys" in config:
+        spec = config["requirement_keys"]
+        if not isinstance(spec, dict) or spec.get("type") != "command":
+            raise ValueError("requirement_keys.type 须为 command")
+        command = spec.get("command")
+        if not isinstance(command, list) or not command or any(not isinstance(arg, str) or not arg for arg in command):
+            raise ValueError("requirement_keys.command 须为非空参数数组，每项为非空字符串")
+        reject_batch_program(command[0])
+        if not safe_patterns(spec.get("inputs", [])):
+            raise ValueError("requirement_keys.inputs 须为相对工程根的文件路径列表")
     return config
+
+
+def unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"重复 JSON 键 {key!r}")
+        result[key] = value
+    return result
+
+
+def key_component(value) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and not re.search(r"[#|\r\n]", value)
+
+
+def reject_batch_program(program: str) -> None:
+    resolved = shutil.which(program) if os.name == "nt" else None
+    if any(PureWindowsPath(path).suffix.lower() in (".cmd", ".bat")
+           for path in (program, resolved) if path):
+        raise ValueError("requirement_keys.command 不接受 .cmd/.bat 批处理作为可执行文件")
+
+
+def start_windows_command(argv: list[str], root: Path):
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle, bool32, dword = wintypes.HANDLE, wintypes.BOOL, wintypes.DWORD
+
+    def winapi(name, result, *args):
+        function = getattr(kernel, name)
+        function.restype = result
+        function.argtypes = args
+        return function
+
+    create = winapi("CreateJobObjectW", handle, ctypes.c_void_p, wintypes.LPCWSTR)
+    open_process = winapi("OpenProcess", handle, dword, bool32, dword)
+    assign = winapi("AssignProcessToJobObject", bool32, handle, handle)
+    terminate = winapi("TerminateJobObject", bool32, handle, dword)
+    close = winapi("CloseHandle", bool32, handle)
+    job = create(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    process = None
+    # The launcher cannot start the provider until it has joined the Job. The provider receives
+    # DEVNULL, and its descendants inherit the Job even when they inherit the output pipes.
+    launcher = (
+        "import subprocess, sys\n"
+        "if sys.stdin.buffer.read(1) != b'1': sys.exit(125)\n"
+        "try:\n"
+        "    sys.exit(subprocess.call(sys.argv[1:], stdin=subprocess.DEVNULL, shell=False))\n"
+        "except OSError as error:\n"
+        "    sys.stderr.write(str(error) + '\\n')\n"
+        "    sys.exit(127)\n"
+    )
+    try:
+        process = subprocess.Popen([sys.executable, "-I", "-S", "-X", "utf8", "-c", launcher, *argv],
+                                   cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   creationflags=subprocess.CREATE_NO_WINDOW, shell=False)
+        with process.stdin:
+            # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+            child = open_process(0x0100 | 0x0001, False, process.pid)
+            if not child:
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                if not assign(job, child):
+                    raise ctypes.WinError(ctypes.get_last_error())
+            finally:
+                close(child)
+            process.stdin.write(b"1")
+        def stop():
+            try:
+                if not terminate(job, 1):
+                    raise ctypes.WinError(ctypes.get_last_error())
+            finally:
+                close(job)
+        return process, stop
+    except BaseException:
+        terminate(job, 1)
+        close(job)
+        if process is not None:
+            process.kill()
+            process.wait(timeout=2)
+            process.stdout.close()
+            process.stderr.close()
+        raise
+
+
+def run_key_command(argv: list[str], root: Path) -> subprocess.CompletedProcess:
+    reject_batch_program(argv[0])
+    deadline = monotonic() + COMMAND_TIMEOUT
+    if os.name == "nt":
+        process, stop = start_windows_command(argv, root)
+    else:
+        process = subprocess.Popen(argv, cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, start_new_session=True, shell=False)
+        def stop():
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    outputs = Queue()
+    def read_output(name, stream):
+        with stream:
+            try:
+                data = stream.read(COMMAND_OUTPUT_LIMIT + 1)
+            except OSError as exc:
+                data = exc
+        outputs.put((name, data))
+
+    readers = [Thread(target=read_output, args=(name, stream), daemon=True)
+               for name, stream in (("stdout", process.stdout), ("stderr", process.stderr))]
+    try:
+        for reader in readers:
+            reader.start()
+        captured = {}
+        for _ in readers:
+            name, data = outputs.get(timeout=max(0, deadline - monotonic()))
+            if isinstance(data, OSError):
+                raise data
+            if len(data) > COMMAND_OUTPUT_LIMIT:
+                raise ValueError(f"{name} 输出超过 {COMMAND_OUTPUT_LIMIT} 字节")
+            captured[name] = data
+        status = process.wait(timeout=max(0, deadline - monotonic()))
+        return subprocess.CompletedProcess(argv, status, captured["stdout"], captured["stderr"])
+    except (Empty, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"超时（{COMMAND_TIMEOUT} 秒）") from exc
+    finally:
+        stop()
+        if process.poll() is None:
+            process.wait(timeout=2)
+
+
+def run_requirement_keys(spec: dict, root: Path, docs: Documents, baseline_dir: Path | None = None,
+                         baseline: dict | None = None, current: list[tuple[str, int, int]] = ()) -> dict:
+    indexes, sources = baseline_sources(baseline_dir, baseline["systems"]) if baseline is not None else ([], [])
+    request = {"version": 1, "docs_root": str(docs.root.resolve()), "baseline": sources,
+               "current": [{"file": file, "line": start, "end_line": end} for file, start, end in current]}
+    command = spec["command"]
+    shown = f"requirement_keys.command {command!r}"
+    try:
+        with TemporaryDirectory(prefix="gap-requirement-keys-") as directory:
+            path = Path(directory) / "request.json"
+            path.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
+            process = run_key_command([*command, str(path)], root)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"{shown} 无法完成：{exc}") from exc
+    if process.returncode:
+        stderr = process.stderr.decode("utf-8", errors="replace").splitlines()[-8:]
+        raise ValueError(f"{shown} 失败，退出码 {process.returncode}，stderr："
+                         + ("\n".join(stderr) if stderr else "（空）"))
+    try:
+        payload = json.loads(process.stdout.decode("utf-8-sig"), object_pairs_hook=unique_json_object)
+        json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if (not isinstance(payload, dict) or type(payload.get("version")) is not int or payload["version"] != 1
+                or not isinstance(payload.get("files"), dict) or not isinstance(payload.get("migrations"), dict)
+                or not isinstance(payload.get("current", {}), dict)):
+            raise ValueError("期望 version: 1、files 对象、migrations 对象及可选 current 对象")
+        line_counts = {}
+        def line_count(file):
+            if file not in line_counts:
+                content = (docs.root / file).read_text(encoding="utf-8-sig")
+                line_counts[file] = content.count("\n") + bool(content and not content.endswith("\n"))
+            return line_counts[file]
+
+        for file, info in payload["files"].items():
+            if (not safe_patterns([file]) or file != posix(file) or not (docs.root / file).is_file()
+                    or not isinstance(info, dict) or not key_component(info.get("identity"))
+                    or not isinstance(info.get("anchors"), dict) or not isinstance(info.get("ambiguous", {}), dict)):
+                raise ValueError(f"files[{file!r}] 须指向现有相对文件并包含 identity、anchors 及可选 ambiguous")
+            anchors, ambiguous = info["anchors"], info.get("ambiguous", {})
+            if anchors.keys() & ambiguous.keys():
+                raise ValueError(f"files[{file!r}] 同时登记了锚点和歧义行")
+            for line, value in (*anchors.items(), *ambiguous.items()):
+                if (not re.fullmatch(r"[1-9][0-9]*", line) or int(line) > line_count(file)
+                        or not isinstance(value, str) or not value.strip()):
+                    raise ValueError(f"files[{file!r}] 行 {line!r} 或地址无效")
+            if not all(map(key_component, anchors.values())):
+                raise ValueError(f"files[{file!r}] 锚点格式无效")
+        problems = []
+        inputs = [file_fingerprint(root / posix(file), posix(file), problems) for file in spec.get("inputs", [])]
+        if problems:
+            raise ValueError("；".join(problems))
+        docs.key_files = payload["files"]
+        docs.project_docs_path = (docs.root.resolve().relative_to(root.resolve()).as_posix()
+                                  if docs.root.resolve().is_relative_to(root.resolve()) else None)
+        docs.key_inputs = {"command": command, "files": inputs,
+                           "anchors_sha256": hashlib.sha256(json.dumps(docs.key_files, sort_keys=True).encode()).hexdigest()}
+
+        def result_index(index, entries, label):
+            if not re.fullmatch(r"0|[1-9][0-9]*", index) or int(index) >= len(entries):
+                raise ValueError(f"{label}[{index!r}] 须为有效{'基线' if label == 'migrations' else '当前范围'}索引")
+            return entries[int(index)]
+
+        def valid_reason(result):
+            return result.keys() == {"reason"} and isinstance(result["reason"], str) and bool(result["reason"].strip())
+
+        for index, result in payload.get("current", {}).items():
+            file, start, end = query = result_index(index, current, "current")
+            supplied = docs.project_key_file(file)
+            if (not isinstance(result, dict) or not supplied
+                    or not (valid_reason(result) or result.keys() == {"anchor"} and key_component(result["anchor"]))):
+                raise ValueError(f"current[{index!r}] 须给已登记文件的 anchor 或 reason")
+            if "anchor" in result and end > line_count(docs.project_key_path(file)):
+                raise ValueError(f"current[{index!r}] 行号超出文件范围 {file}:{start}-{end}")
+            docs.key_ranges[query] = result
+
+        migrations = {}
+        for index, result in payload["migrations"].items():
+            name, row_index = result_index(index, indexes, "migrations")
+            if not isinstance(result, dict):
+                raise ValueError(f"migrations[{index!r}] 须为对象")
+            if valid_reason(result):
+                resolved = result
+            else:
+                shapes = ({"file", "line"}, {"file", "line", "end_line"},
+                          {"file", "line", "end_line", "anchor"})
+                if result.keys() not in shapes:
+                    raise ValueError(f"migrations[{index!r}] 须给 reason 或 file/line（可附范围与锚点）")
+                file, line = result["file"], result["line"]
+                end_line = result.get("end_line", line)
+                if (not safe_patterns([file]) or file != posix(file) or type(line) is not int
+                        or type(end_line) is not int or line < 1 or end_line < line
+                        or not (docs.root / file).is_file() or end_line > line_count(file)):
+                    raise ValueError(f"migrations[{index!r}] 须指向现有相对文件及有效行范围 {file}:{line}-{end_line}")
+                supplied = docs.key_files.get(file)
+                if "anchor" in result:
+                    if not supplied or line == end_line or not key_component(result["anchor"]):
+                        raise ValueError(f"migrations[{index!r}] 范围锚点须指向已登记文件的有效跨行出处")
+                    prefix = f"{supplied['identity']}#{result['anchor']}"
+                else:
+                    if supplied and (line != end_line or str(line) not in supplied["anchors"]):
+                        raise ValueError(f"migrations[{index!r}] 指向未登记的锚点 {file}:{line}")
+                    prefix = key_prefix(file, line, file.lower().endswith(".csv"), docs)
+                resolved = {"prefix": prefix}
+            migrations.setdefault(name, {})[row_index] = resolved
+        return migrations
+    except UnicodeError as exc:
+        raise ValueError(f"{shown} 输出含无法按 UTF-8 编码或解码的字符串：{exc}") from exc
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"{shown} 输出或依赖无效：{exc}") from exc
 
 
 def document_revisions(system: dict, docs: Documents) -> tuple[list[dict], list[str]]:
@@ -653,7 +1060,8 @@ def document_revisions(system: dict, docs: Documents) -> tuple[list[dict], list[
         fields = {key: entry[key] for key in ("revision_id", "revision") if entry and entry.get(key) is not None}
         fingerprint = file_fingerprint(docs.root / file, file, problems)
         revisions.append({**fingerprint, **fields,
-                          "identity": (entry or {}).get("node_token") or PurePosixPath(file).stem})
+                          "identity": (docs.key_files.get(file) or {}).get("identity")
+                          or (entry or {}).get("node_token") or PurePosixPath(file).stem})
     return revisions, problems
 
 
@@ -775,6 +1183,7 @@ def input_snapshot(system: dict, docs: Documents, root: Path | None, scan: dict 
                 notes.append(f"代码证据未被范围唯一覆盖：{citation}；比较扩大到全工程")
                 break
     return {"version": 1, "docs": [{k: d[k] for k in ("file", "sha256", "identity")} for d in revisions],
+            **({"requirement_keys": docs.key_inputs} if docs.key_inputs is not None else {}),
             "refs": refs, "project_inputs": project_inputs, "scan_refs": extra_refs,
             "scan": scan, "code": code, "problems": problems, "notes": notes}
 
@@ -819,6 +1228,8 @@ def make_plan(config: dict, baseline: dict | None, baseline_dir: Path | None, ro
                 scan = snapshot.get("scan")
                 current_inputs = input_snapshot(system, docs, root, scan if isinstance(scan, dict) else None, [])
                 reasons.extend(current_inputs["problems"])
+                if snapshot.get("requirement_keys") != current_inputs.get("requirement_keys"):
+                    reasons.append("要求键配置或锚点指纹与基线不同")
                 for key, label in (("docs", "设计文件内容/身份或集合"), ("refs", "参考文件内容或集合"),
                                    ("project_inputs", "项目声明/裁决/账本"), ("scan_refs", "实际补读参考文件")):
                     if key not in snapshot or current_inputs[key] != snapshot[key]:
@@ -917,7 +1328,7 @@ def collect_system(path: Path, report: Report, docs: Documents, config: dict,
     return data
 
 
-def stamp_keys(path: Path, rows: list[dict]) -> None:
+def render_stamped_keys(path: Path, rows: list[dict]) -> str:
     """仅改 Features 表，保留其他行及表内原始转义。"""
     lines = path.read_text(encoding="utf-8-sig").splitlines(keepends=True)
     inside, index = False, 0
@@ -944,7 +1355,7 @@ def stamp_keys(path: Path, rows: list[dict]) -> None:
             prefix = prefix.rsplit("|", 1)[0].rstrip()
         ending = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
         lines[i] = prefix + " | " + value + " |" + ending
-    path.write_text("".join(lines), encoding="utf-8", newline="")
+    return "".join(lines)
 
 
 def carry_reports(output: Path, baseline_dir: Path, names: list[str], docs: Documents,
@@ -974,12 +1385,19 @@ def carry_reports(output: Path, baseline_dir: Path, names: list[str], docs: Docu
     for name, _, _, _ in prepared:
         if name in record["systems"]:
             raise ValueError(f"拒绝覆盖 RUN.json 中已有系统：{name}")
-    output.mkdir(parents=True, exist_ok=True)
-    for name, target, text, data in prepared:
-        with target.open("x", encoding="utf-8") as stream:
-            stream.write(text)
+    for name, _, _, data in prepared:
         record["systems"][name] = data
-    run_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    encoded = [(target, text_bytes(text)) for _, target, text, _ in prepared]
+    record_bytes = text_bytes(json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+    output.mkdir(parents=True, exist_ok=True)
+    for target, content in encoded:
+        with target.open("xb") as stream:
+            stream.write(content)
+    run_path.write_bytes(record_bytes)
+
+
+def text_bytes(text: str) -> bytes:
+    return text.replace("\n", os.linesep).encode("utf-8")
 
 
 def main(argv=None) -> int:
@@ -1041,6 +1459,9 @@ def main(argv=None) -> int:
         if manifest and not manifest.is_file():
             raise ValueError(f"配置的 manifest 不存在：{manifest}")
         docs = Documents(docs_root, manifest)
+        key_spec = config.get("requirement_keys")
+        if key_spec and not (args.report or args.carry or args.legacy) and (not args.project_root or not docs_root):
+            raise ValueError("requirement_keys 需要 --project-root 和设计目录")
         if args.report:
             report = inspect_report(args.report, args.stage, args.legacy)
             for warning in report.warnings:
@@ -1058,6 +1479,8 @@ def main(argv=None) -> int:
                             else {"systems": {p.stem: {} for p in report_paths(args.baseline)[0]}})
             if not config and args.output_dir and args.output_dir.is_dir():
                 names.extend(p.stem for p in report_paths(args.output_dir)[0])
+            if key_spec:
+                run_requirement_keys(key_spec, args.project_root, docs)
             plan = make_plan(config, baseline, args.baseline, args.project_root, docs,
                              [x.strip() for x in (args.force or "").split(",") if x.strip()], names)
             if args.json:
@@ -1122,8 +1545,11 @@ def main(argv=None) -> int:
     print(next(line for line in rendered.splitlines() if line.startswith("| 合计 |")))
     passed = bool(reports) and not missing and not any(r.problems for r in reports)
     run, transitions = None, None
+    prepared = []
     if passed:
         try:
+            migrations = (run_requirement_keys(key_spec, args.project_root, docs, args.baseline, baseline, current_range_sources(paths))
+                          if key_spec and not args.legacy else None)
             systems = {report.name: collect_system(path, report, docs, config, args.project_root, is_legacy(path))
                        for path, report in zip(paths, reports)}
             for name, data in systems.items():
@@ -1155,27 +1581,35 @@ def main(argv=None) -> int:
                     run[key] = original.get(key)
             if baseline is not None:
                 transitions, notices = transitions_text(systems, baseline["systems"], args.baseline, args.match_threshold,
-                    args.project_root)
+                    args.project_root, migrations)
                 for notice in notices:
                     print(notice)
             if args.stamp_keys:
                 for path in paths:
-                    stamp_keys(path, systems[path.stem]["rows"])
+                    prepared.append((path, render_stamped_keys(path, systems[path.stem]["rows"]).encode("utf-8")))
         except (OSError, ValueError) as exc:
             print(f"不通过：运行记录或键生成失败：{exc}")
             return 1
-    if args.write_summary:
+    if args.write_summary and (passed or not key_spec):
         destination = (args.out or args.output_dir) / "SUMMARY.md"
         try:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_text(rendered, encoding="utf-8")
+            prepared.append((destination, text_bytes(rendered)))
             if run is not None:
-                (destination.parent / "RUN.json").write_text(json.dumps(run, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                prepared.append((destination.parent / "RUN.json",
+                                 text_bytes(json.dumps(run, ensure_ascii=False, indent=2) + "\n")))
             if transitions is not None:
-                (destination.parent / "TRANSITIONS.md").write_text(transitions, encoding="utf-8")
-        except OSError as exc:
-            print(f"不通过：汇总写入失败：{exc}")
+                prepared.append((destination.parent / "TRANSITIONS.md", text_bytes(transitions)))
+        except (ValueError, RecursionError) as exc:
+            print(f"不通过：汇总序列化或 UTF-8 编码失败：{exc}", file=sys.stderr)
             return 1
+    try:
+        for path, content in prepared:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+    except OSError as exc:
+        print(f"不通过：产物写入失败：{exc}", file=sys.stderr)
+        return 1
+    if args.write_summary and (passed or not key_spec):
         print(f"已写入 {destination}")
     print("总评：" + ("全部通过" if passed else "有不通过项"))
     return 0 if passed else 1

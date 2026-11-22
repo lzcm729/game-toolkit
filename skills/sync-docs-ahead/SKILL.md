@@ -29,6 +29,7 @@ description: >
    远程导出由项目相应文档同步 skill 负责，导出后在 CLAUDE.md 登记指针，再从下一步继续。
 3. 有工程根下的 `gap-analysis.config.yaml` 就按配置的 `systems` 分派：`docs` 评分、`refs` 只参考，
    `scope` 定边界、`code` 作源码线索；`docs_root` 缺省沿 CLAUDE.md 指针，解析后传给脚本。
+   项目可用可选的 `requirement_keys` 命令提供稳定出处锚点与旧键迁移地址，见[要求键命令接口](references/requirement-keys.md)。
    配置格式见 [examples/README.md](examples/README.md)。自动发现只在无配置时兜底：
    Glob 设计目录下全部 `**/*.md`，并纳入各系统的 CSV／HTML 内容表。按文件名取系统名：
    括号里有英文时取英文系统名；有数字前缀时去掉前缀、使用余下名称；否则用去扩展名的文件名。
@@ -112,6 +113,9 @@ Summary 八行、五状态计数、两个比例、非空 Scan Scope、出处可�
 （`--match-threshold` 默认 0.6），其余记新增／消失。汇总目录同时写 `TRANSITIONS.md`，
 stdout 给各系统变化小计与稳定率；稳定率为一级匹配行数 ÷ 基线总行数，不代表实现覆盖率。
 锚点漂移找回独立计数，不进入一级稳定率；Code-only 的文字集合差仅作「描述差异、待核机制变化」，保留 code_ref。
+配置 `requirement_keys` 时，项目明确待核优先，其余先判原键，再按项目地址用原 h8 或唯一措辞配对。两个稳定地址之间不跨地址漂移。
+无法唯一配对的旧键保留在 `TRANSITIONS.md` 的待核表，单独计数。配置和项目命令的输入指纹参与增量判断。
+分析者和复核者继续写可实际核对的文件与行号。记录级要求引用记录标识所在行，字段级要求引用字段所在行。
 
 新报告默认严格校验；只在重读历史产物时使用 `--legacy`（可配 `--write-summary --out DIR`），
 旧基线/旧沿用报告自动兼容并明确告警。历史 RUN 的行键保留，不补历史输入指纹、不升级成新校验版本，
