@@ -3,6 +3,16 @@
 `game-toolkit` Claude Code plugin — game design contracts, design-doc workflows, and a Godot asset pipeline.
 （3.0.0 起不再提供 slash command；历史版本的记载保持原样。）
 
+## 4.21.0 (2026-11-22)
+
+parallel-implement：本机有常驻工作区池时先用池，不再一律 `git worktree add`。起因是一个引擎项目在本机常驻了一组已编好的 worktree（一份完整检出约 20 GB），新建一份既占盘又要全量编译，而原流程每次都新建。
+
+- **怎么判断有池**：项目说明（CLAUDE.md、AGENTS.md 等）或本机给该项目的记忆里写了池的位置和认领、释放方法才算有。`git worktree list` 里看到像池的常驻 worktree、却找不到写明的用法时问用户，不猜着用。
+- **有池**：每个系统认领一个空闲池，在里面切出本路分支；池不够就减少同批系统数、等前一路释放或问用户，不另建 worktree 凑数；认领前看占用记录和未提交改动，不清别人的东西；主工作区里不进仓库的本机脚本在池里没有，给 agent 的命令写主工作区绝对路径。
+- **收尾**：用了池的只释放、不删池；池里还检出着本路分支时 `git branch -d` 会拒绝，属正常，等池被下一路切走后再删或按项目习惯留着。中断恢复补看池的占用记录。
+- **没有池**的项目流程不变。
+- **测试**：只改了 SKILL.md 正文，全量 1527 通过。
+
 ## 4.20.0 (2026-11-19)
 
 设计表可以是带 JSON 数据块的 HTML：三处读者认它。起因是一个使用方项目把设计表从 CSV 换成 HTML 文件（数据放在 `<script type="application/json">` 里、一个格子一行）；插件侧的改法都是通用的，不认任何具体格式。
