@@ -110,7 +110,6 @@ def test_release_requires_matching_lease_and_keeps_branch(worktree_pool):
         result = wt.pool("release", "pool-a", *args, check=False)
         assert result.returncode != 0
         assert wt.lease.read_bytes() == original
-    assert wt.pool("claim", "pool-a", "泳道一", branch, check=False).returncode != 0
     wt.pool("release", "pool-a", "--lease", lease)
     assert not wt.lease.exists()
     assert wt.git("branch", "--show-current", cwd=wt.path).stdout.strip() == branch
@@ -123,17 +122,107 @@ def test_release_requires_matching_lease_and_keeps_branch(worktree_pool):
     assert not wt.lease.exists()
 
 
-@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
-def test_legacy_lease_blocks_claim_and_releases_by_exact_lane(worktree_pool, newline):
+def test_resume_keeps_lease_and_reruns_hook_without_switching_current_branch(worktree_pool):
     wt = worktree_pool
-    wt.lease.write_bytes(newline.join([b"lane=old.*", b"branch=feat/old", b"since=2026-10-21T12:00"]))
+    with wt.config.open("a", encoding="utf-8") as config:
+        config.write('post_claim=git branch --show-current >> ignored.txt\n')
+    lease = lease_number(wt.pool("claim", "pool-a", "lane", "feat/resume", "main"))
+    original = wt.lease.read_bytes()
+    # 在原分支上续用时只跑池钩子。重新 git switch 会触发这个 Git 钩子并失败。
+    checkout_hook = wt.repo / ".git" / "hooks" / "post-checkout"
+    checkout_hook.write_bytes(b"#!/bin/sh\nexit 1\n")
+    checkout_hook.chmod(0o755)
+
+    resumed = wt.pool("claim", "pool-a", "lane", "feat/resume")
+    assert lease_number(resumed) == lease
+    assert wt.lease.read_bytes() == original
+    assert (wt.path / "ignored.txt").read_text(encoding="utf-8").splitlines() == ["feat/resume", "feat/resume"]
+    assert not wt.lock.exists()
+    wt.pool("release", "pool-a", "--lease", lease)
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+def test_legacy_lease_can_resume_and_releases_by_exact_lane(worktree_pool, newline):
+    wt = worktree_pool
+    wt.git("branch", "feat/old", "main")
+    original = newline.join([b"lane=old.*", b"branch=feat/old", b"since=2026-10-21T12:00"])
+    wt.lease.write_bytes(original)
     listed = wt.pool("list").stdout
     assert "占用" in listed and "lane=old.*" in listed
     assert wt.pool("claim", "pool-a", "old.*", "feat/new", "main", check=False).returncode != 0
+    resumed = wt.pool("claim", "pool-a", "old.*", "feat/old")
+    assert "旧记录，无租约号" in resumed.stdout
+    assert "lease=" not in resumed.stdout
+    assert wt.git("branch", "--show-current", cwd=wt.path).stdout.strip() == "feat/old"
+    assert wt.lease.read_bytes() == original
     assert wt.pool("release", "pool-a", "--lane", "old-x", check=False).returncode != 0
     assert wt.pool("release", "pool-a", "--lease", "anything", check=False).returncode != 0
     wt.pool("release", "pool-a", "--lane", "old.*")
     assert not wt.lease.exists()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("lane", "feat/other"),
+        ("another-lane", "feat/held"),
+        ("lane", "feat/held", "main"),
+        ("lane", "-", "main"),
+    ],
+    ids=["分支不同", "路名不同", "带起点", "分离头指针"],
+)
+def test_occupied_pool_rejects_claim_that_is_not_a_resume(worktree_pool, args):
+    wt = worktree_pool
+    wt.git("branch", "feat/other", "main")
+    wt.pool("claim", "pool-a", "lane", "feat/held", "main")
+    original = wt.lease.read_bytes()
+
+    result = wt.pool("claim", "pool-a", *args, check=False)
+    assert result.returncode != 0 and "请先由持有人释放" in result.stderr
+    assert wt.lease.read_bytes() == original
+    assert wt.git("branch", "--show-current", cwd=wt.path).stdout.strip() == "feat/held"
+    assert not wt.lock.exists()
+
+
+def test_resume_rejects_untracked_files_and_keeps_record(worktree_pool):
+    wt = worktree_pool
+    wt.pool("claim", "pool-a", "lane", "feat/held", "main")
+    original = wt.lease.read_bytes()
+    (wt.path / "untracked.txt").touch()
+
+    result = wt.pool("claim", "pool-a", "lane", "feat/held", check=False)
+    assert result.returncode != 0 and "含未跟踪文件" in result.stderr
+    assert wt.lease.read_bytes() == original
+    assert not wt.lock.exists()
+
+
+def test_resume_switch_failure_keeps_original_lease(worktree_pool):
+    wt = worktree_pool
+    wt.pool("claim", "pool-a", "lane", "feat/held", "main")
+    original = wt.lease.read_bytes()
+    checkout_hook = wt.repo / ".git" / "hooks" / "post-checkout"
+    wt.git("switch", "--detach", cwd=wt.path)
+    checkout_hook.write_bytes(b"#!/bin/sh\nexit 1\n")
+    checkout_hook.chmod(0o755)
+
+    result = wt.pool("claim", "pool-a", "lane", "feat/held", check=False)
+    assert result.returncode != 0 and "保留原占用记录" in result.stderr
+    assert wt.git("branch", "--show-current", cwd=wt.path).stdout.strip() == "feat/held"
+    assert wt.lease.read_bytes() == original
+    assert not wt.lock.exists()
+
+
+def test_remote_only_branch_needs_explicit_start(worktree_pool):
+    wt = worktree_pool
+    wt.git("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+    wt.git("update-ref", "refs/remotes/origin/feat/remote-only", "main")
+
+    result = wt.pool("claim", "pool-a", "lane", "feat/remote-only", check=False)
+    assert result.returncode != 0
+    assert not wt.lease.exists()
+    wt.pool("claim", "pool-a", "lane", "feat/remote-only", "origin/feat/remote-only")
+    assert wt.git("branch", "--show-current", cwd=wt.path).stdout.strip() == "feat/remote-only"
+    assert wt.git("rev-parse", "feat/remote-only").stdout == wt.git("rev-parse", "origin/feat/remote-only").stdout
 
 
 def test_status_checks_tracked_and_untracked_even_if_user_config_hides_them(worktree_pool):
@@ -181,7 +270,7 @@ def test_hook_receives_only_pool_values_and_runs_in_pool(worktree_pool):
     assert wt.run([wt.bash, "-c", '[[ "$1" -ef "$2" ]]', "-", repo_path, str(wt.repo)]).returncode == 0
 
 
-def test_force_cannot_release_while_hook_is_running(worktree_pool):
+def test_resume_and_force_release_cannot_proceed_while_hook_is_running(worktree_pool):
     wt = worktree_pool
     ready = wt.path / "hook-ready"
     finish = wt.path / "hook-finish"
@@ -196,6 +285,8 @@ def test_force_cannot_release_while_hook_is_running(worktree_pool):
             while not ready.is_file() and owner.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.05)
             assert ready.is_file()
+            result = wt.pool("claim", "pool-a", "lane", "feat/held", check=False)
+            assert result.returncode != 0 and "无法占位" in result.stderr
             result = wt.pool("release", "pool-a", "--force", check=False)
             assert result.returncode != 0 and "无法占位" in result.stderr
             assert wt.lease.is_file()

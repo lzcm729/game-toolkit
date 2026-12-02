@@ -120,7 +120,7 @@ Phase 5: 清理（worktree + branch + Team）
 
 ### 先看本机有没有常驻工作区池
 
-用 [worktree-pool](../worktree-pool/SKILL.md) 核对本机是否有常驻池。有池就由协调者按该 skill 认领，
+用 [worktree-pool](../worktree-pool/SKILL.md) 核对本机是否有常驻池。有池就先向用户确认用哪几个池，再由协调者按该 skill 认领，
 每个系统一个池，从 Phase 1 完成后的 HEAD 切分支。把池、路名、分支、起点 SHA 和入口返回的租约号记进
 `implementation-checklist.md`。给 agent 的 prompt 写明池已认领及其绝对路径。
 

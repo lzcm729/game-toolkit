@@ -234,8 +234,25 @@ run_hook() (
   fi
 )
 
+lease_value() {
+  local line prefix="$1="
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    if [[ $line == "$prefix"* ]]; then
+      printf '%s\n' "${line#"$prefix"}"
+      return 0
+    fi
+  done < "$lease_file"
+  return 1
+}
+
+lease_matches() {
+  local value
+  value="$(lease_value "$1")" && [ "$value" = "$2" ]
+}
+
 claim_pool() {
-  local lane=$1 branch=$2 start=${3-} status lease_id since
+  local lane=$1 branch=$2 start=${3-} status lease_id='' since resuming=no
   local before_ref before_commit after_ref after_commit after_status
   [[ -n $lane && $lane != *[$'\r\n']* ]] || die '路名不能为空或带换行'
   [[ -n $branch && $branch != *[$'\r\n']* ]] || die '分支不能为空或带换行'
@@ -244,7 +261,12 @@ claim_pool() {
   fi
   begin_operation
   if [ -e "$lease_file" ] || [ -L "$lease_file" ]; then
-    die "$pool $(occupancy)，请换池或由持有人释放"
+    if [ -n "$start" ] || [ ! -f "$lease_file" ] ||
+       ! lease_matches lane "$lane" || ! lease_matches branch "$branch"; then
+      die "$pool $(occupancy)，请先由持有人释放，或换一个池"
+    fi
+    resuming=yes
+    lease_id="$(lease_value lease)" || lease_id=''
   fi
   inspect_pool || die "$pool：$pool_error（$pool_path）"
   status="$(dirty_status)" || die "$pool 无法读取改动"
@@ -254,13 +276,15 @@ claim_pool() {
       die "主仓库里解析不出起点 $3"
   fi
   before_ref="$(git -C "$pool_path" symbolic-ref --quiet HEAD)" || before_ref=''
-  before_commit="$(git -C "$pool_path" rev-parse --verify HEAD)" || die "$pool 无法读取起始提交"
-  lease_id="$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')" || die '无法生成租约号'
-  [ "${#lease_id}" -eq 32 ] || die '无法生成完整租约号'
-  since="$(date -u '+%Y-%m-%dT%H:%M:%SZ')" || die '无法读取认领时间'
-  # 先发布完整租约再切换。进程在切换或钩子中被杀时，池仍被占用。
-  printf 'lane=%s\nbranch=%s\nsince=%s\nlease=%s\n' "$lane" "$branch" "$since" "$lease_id" > "$pending_record" &&
-    mv -- "$pending_record" "$lease_file" || die "$pool 无法写入租约"
+  if [ "$resuming" = no ]; then
+    before_commit="$(git -C "$pool_path" rev-parse --verify HEAD)" || die "$pool 无法读取起始提交"
+    lease_id="$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')" || die '无法生成租约号'
+    [ "${#lease_id}" -eq 32 ] || die '无法生成完整租约号'
+    since="$(date -u '+%Y-%m-%dT%H:%M:%SZ')" || die '无法读取认领时间'
+    # 先发布完整租约再切换。进程在切换或钩子中被杀时，池仍被占用。
+    printf 'lane=%s\nbranch=%s\nsince=%s\nlease=%s\n' "$lane" "$branch" "$since" "$lease_id" > "$pending_record" &&
+      mv -- "$pending_record" "$lease_file" || die "$pool 无法写入租约"
+  fi
 
   local switch_args=()
   if [ "$branch" = - ]; then
@@ -270,7 +294,11 @@ claim_pool() {
   else
     switch_args=(--no-guess -- "$branch")
   fi
-  if ! git -C "$pool_path" switch -q "${switch_args[@]}"; then
+  if { [ "$resuming" = no ] || [ "$before_ref" != "refs/heads/$branch" ]; } &&
+     ! git -C "$pool_path" switch -q "${switch_args[@]}"; then
+    if [ "$resuming" = yes ]; then
+      die "$pool 续用切换失败，保留原占用记录，请核对"
+    fi
     after_ref="$(git -C "$pool_path" symbolic-ref --quiet HEAD)" || after_ref=''
     if after_commit="$(git -C "$pool_path" rev-parse --verify HEAD)" &&
        after_status="$(dirty_status)" &&
@@ -280,16 +308,10 @@ claim_pool() {
     fi
     die "$pool 切换失败且状态可能已变化，保留租约 $lease_id，请核对"
   fi
-  run_hook || die "$pool 认领后钩子失败，保留租约 $lease_id，请处理后再开工"
-  printf '%s 路名=%s 分支=%s lease=%s\n路径=%s\n' "$pool" "$lane" "$branch" "$lease_id" "$pool_path"
-}
-
-lease_matches() {
-  local line expected="$1=$2"
-  while IFS= read -r line || [ -n "$line" ]; do
-    [ "${line%$'\r'}" != "$expected" ] || return 0
-  done < "$lease_file"
-  return 1
+  local lease_label='旧记录，无租约号'
+  if [ -n "$lease_id" ]; then lease_label="lease=$lease_id"; fi
+  run_hook || die "$pool 认领后钩子失败，保留占用记录（$lease_label），请处理后再开工"
+  printf '%s 路名=%s 分支=%s %s\n路径=%s\n' "$pool" "$lane" "$branch" "$lease_label" "$pool_path"
 }
 
 release_pool() {
