@@ -1,6 +1,6 @@
 # game-toolkit
 
-Claude Code 插件源码仓库。当前版本 v4.21.0，游戏设计与实现契约工具箱：分层契约、设计文档工作流、配套编排、可插拔引擎适配的资源管线。
+Claude Code 插件源码仓库。当前版本 v4.23.0，游戏设计与实现契约工具箱：分层契约、设计文档工作流、配套编排、可插拔引擎适配的资源管线。
 
 > 本文是**维护者文档**（怎么改这个插件）。只想用它的话看 [README.md](README.md)。
 
@@ -93,7 +93,7 @@ evals/                          # 手动跑的评测（调外部 AI，不进普�
 - **知识/理论**：`game-design-theory/`（四本设计书知识库）、`game-dev-lessons/`（实战判据与清单，已去项目锚点）、`model-predict-verify/`（数值问题的建模—推演—验证—更新工作环）、`game-ui-design/`（引擎无关的游戏 UI 原则）、`book-to-reference/`
 - **可选技术适配**：`react-game-ui/`（Web 栈的游戏 UI 实现模式，只在项目确实用 React 时才用）
 - **代码/文档同步**：`sync-code-ahead/`（代码→文档）、`sync-docs-ahead/`（文档→代码 gap 分析）
-- **实现执行**：`parallel-implement/`（git worktree 并行实现）、`generate-assets/`（schema-driven 批量资源生成，
+- **实现执行**：`parallel-implement/`（git worktree 并行实现）、`worktree-pool/`（本机常驻工作区池的认领与释放，脚本读主工作区 `.claude/worktrees/pools.conf`；parallel-implement 有池时照它做）、`generate-assets/`（schema-driven 批量资源生成，
   路径系统 Godot / filesystem）、`asset-config/`（建立与维护 asset-config.yaml；
   那份配置不属于 generate-assets，后者只是目前唯一的消费者）
 

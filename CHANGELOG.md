@@ -3,6 +3,16 @@
 `game-toolkit` Claude Code plugin — game design contracts, design-doc workflows, and a Godot asset pipeline.
 （3.0.0 起不再提供 slash command；历史版本的记载保持原样。）
 
+## 4.23.0 (2026-12-02)
+
+新增 `worktree-pool`：本机常驻工作区池的通用规矩与认领脚本。起因是一个 UE 项目（一份完整检出约 20 GB LFS）给多路 AI 常驻了一组已编好的 worktree，规矩一直只写在那台机器上；作者开始直接让 Codex 用 worktree，问能否放进插件。4.21.0 写在 parallel-implement 里的池那一节搬到这里，parallel-implement 改成指向它。
+
+- **规矩**：按「确认本机的池 → 认领 → 在池里干活 → 交回、合并和释放」写，每条带原因：哪些入口会自行检出、要避开；共用对象库、引用、钩子与 stash 栈的坑；大批 LFS 资源切换时跳过 smudge、开引擎前补检出并核指针文件；证据目录先摘目录链接再清理、只留日志截图等交付材料。
+- **脚本 `scripts/wt_pool.sh`**（`list`、`setup`、`claim`、`release`）：池名、路径、端口等从主工作区 `.claude/worktrees/pools.conf` 读，也可 `--config`；认领后钩子可选，附 UE 写 `ServerPort` 的样例。对照 treehouse 补了三处：排他文件占位，两个会话同时认领只有一个成功；认领发租约号，`release` 要 `--lease` 或 `--lane` 对得上，`--force` 才无条件放；改动判断含未跟踪文件。`setup` 用 `git worktree lock` 锁住常驻池防 prune，并标出独立克隆。同一路名、同一分支再认领算续用，沿用原租约号。
+- **兼容**：旧的三行占用记录（`lane=`、`branch=`、`since=`）照样算占用，可按路名续用和释放。
+- **使用者要注意**：`release <池>` 不带凭据会被拒绝；三参数 `claim` 续做已有分支要求本地已有该分支，只在远端的用四参数形式加 `origin/<分支>`；进程被强杀会留下 `<池>.lease.lock`，确认无人在操作后手工删。macOS 未实机跑过。
+- **测试**：新增 25 条真实 git 集成测试（Windows Git Bash 与 WSL Ubuntu 都过），全量 1584 通过。
+
 ## 4.22.0 (2026-11-22)
 
 对表的旧要求键能接到设计数据迁移后的新位置。起因是一个使用方项目把 CSV 设计表换成带 JSON 数据块的 HTML，又把两张内嵌表写回正文：旧轮基线按「表身份#r行#摘要」铸的键和新出处接不上，迁移表把同一条要求判成一条新增、一条消失；HTML 出处按物理行铸锚点，文件一改就漂。插件照 4.20.0 的口径不认具体格式，地址由项目命令给。
