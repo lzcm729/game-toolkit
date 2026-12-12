@@ -3,6 +3,15 @@
 `game-toolkit` Claude Code plugin — game design contracts, design-doc workflows, and a Godot asset pipeline.
 （3.0.0 起不再提供 slash command；历史版本的记载保持原样。）
 
+## 4.24.0 (2026-12-12)
+
+三个 skill 各补一句，来自一个多人项目近一个月的试玩与数值回路。
+
+- **game-dev-lessons 第 1 条（样本量）**：数样本前先确认它们真的不同。随机源关了，或对这一段不起作用时，换种子跑出来是同一条轨迹，要换起始条件才算新样本。model-predict-verify 的「确认批用没用过的种子」同步补上这个例外。
+- **model-predict-verify 常见错法**：日志里好算的均值、占比不等于玩家看得见。判据先写成多快、持续多久、什么姿态，在已有试玩日志上回放，和玩家每次的说法对得上再用。
+- **collect-rulings 写题**：题目前提只用裁决人见过的画面或材料里有的事，自己推出来的标明是推测；写「你试过 X」之前先核 X 真的发生过。
+- **测试**：只改正文，全量 1584 通过。
+
 ## 4.23.0 (2026-12-02)
 
 新增 `worktree-pool`：本机常驻工作区池的通用规矩与认领脚本。起因是一个 UE 项目（一份完整检出约 20 GB LFS）给多路 AI 常驻了一组已编好的 worktree，规矩一直只写在那台机器上；作者开始直接让 Codex 用 worktree，问能否放进插件。4.21.0 写在 parallel-implement 里的池那一节搬到这里，parallel-implement 改成指向它。
