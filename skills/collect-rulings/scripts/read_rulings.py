@@ -17,7 +17,8 @@ import sys
 from pathlib import Path
 
 # 结果文字一行长这样：E1 装备栏要不要单独做：A（做两格装备栏）   或   …：（未选）
-TEXT_LINE = re.compile(r"：(?:(?P<key>[A-Za-z0-9]+)（[^（）]*）|（未选）)\s*$")
+# 选项标签自己可能带全角括号（A（按实际感受到区别（第 1 轮的乙））），所以从行尾配对括号找键。
+KEY_BEFORE = re.compile(r"：(?P<key>[A-Za-z0-9]*)$")
 NOTE_LINE = re.compile(r"^\s*备注：(?P<note>.*)$")
 
 
@@ -36,23 +37,45 @@ def index_page(data: dict) -> dict:
     return out
 
 
+def parse_choice(line: str):
+    """结果行 → (题号, 选项键；没选是 None)。认不出返回 None。"""
+    s = line.rstrip()
+    if not s.endswith("）"):
+        return None
+    depth = 0
+    for i in range(len(s) - 1, -1, -1):
+        if s[i] == "）":
+            depth += 1
+        elif s[i] == "（":
+            depth -= 1
+            if depth == 0:
+                break
+    else:
+        return None
+    m = KEY_BEFORE.search(s[:i])
+    if not m or (not m.group("key") and s[i + 1:-1] != "未选"):
+        return None
+    did = s.strip().split(None, 1)[0].split("：", 1)[0]
+    return did, m.group("key") or None
+
+
 def parse_text(text: str) -> dict:
-    choices, notes, last = {}, {}, None
+    choices, notes, unread, last = {}, {}, [], None
     for raw in text.splitlines():
         line = raw.rstrip()
         m = NOTE_LINE.match(line)
         if m and last:
             notes[last] = m.group("note").strip()
             continue
-        m = TEXT_LINE.search(line)
-        if not m:
+        got = parse_choice(line)
+        if not got:
+            if line.strip() and not line.strip().startswith("【"):
+                unread.append(line.strip())
             continue
-        head = line.strip().split(None, 1)[0]
-        did = head.split("：", 1)[0]
-        last = did
-        if m.group("key"):
-            choices[did] = m.group("key")
-    return {"choices": choices, "notes": notes, "done": None, "date": None}
+        last = got[0]
+        if got[1]:
+            choices[got[0]] = got[1]
+    return {"choices": choices, "notes": notes, "done": None, "date": None, "unread": unread}
 
 
 def restate(page: dict, result: dict) -> "tuple[str, list]":
@@ -64,6 +87,10 @@ def restate(page: dict, result: dict) -> "tuple[str, list]":
         errors.append("date 对不上：裁决单是 %s，结果是 %s —— 拿错文件了？" % (pdate, result["date"]))
     choices = result.get("choices") or {}
     notes = result.get("notes") or {}
+    for line in result.get("unread") or []:
+        did = line.split(None, 1)[0].split("：", 1)[0]
+        if did in items:
+            errors.append("题 %s 那一行认不出选了哪项，核对贴回的原文：%s" % (did, line))
     for did, key in choices.items():
         if did not in items:
             errors.append("结果里的题 %s 不在裁决单上 —— 拿错文件了？" % did)

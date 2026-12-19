@@ -78,6 +78,33 @@ def test_pasted_text_fallback(tmp_path, capsys):
     assert "未知（贴回的文字）" in out
 
 
+def test_pasted_text_label_with_nested_parens(tmp_path, capsys):
+    """选项标签自己带全角括号时，行尾是两层括号，照样认出选了哪项。"""
+    data = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    data["groups"][0]["items"][0]["opts"][0][1] = "做两格装备栏（第 1 轮的乙）"
+    page = tmp_path / "裁决单.json"
+    page.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    text = tmp_path / "贴回来的.txt"
+    text.write_text("【背包与装备栏】\nE1 装备栏要不要单独做：A（做两格装备栏（第 1 轮的乙））\n"
+                    "E2 坏了的工具（多人时）：B（空着，玩家手动换）\n"
+                    "【战斗】\nF1 倒地后能不能被队友拉起：（未选）\n", encoding="utf-8")
+    assert rr.main([str(page), "--text", str(text)]) == 0
+    out = capsys.readouterr().out
+    assert "| E1 | 装备栏要不要单独做 | A 做两格装备栏（第 1 轮的乙） | 是 |" in out
+    assert "| E2 |" in out and "B 空着，玩家手动换" in out
+    assert "未选：F2, F1" in out
+
+
+def test_pasted_text_unreadable_choice_line_stops(tmp_path, capsys):
+    """以题号开头、却认不出选项的行不能悄悄当成没选。"""
+    page = _page(tmp_path)
+    text = tmp_path / "贴回来的.txt"
+    text.write_text("这是我的选择：\nE1 装备栏要不要单独做：A（做两格装备栏\n", encoding="utf-8")
+    assert rr.main([str(page), "--text", str(text)]) == 1
+    err = capsys.readouterr().err
+    assert "E1" in err and "认不出" in err and "这是我的选择" not in err
+
+
 def test_confirmation_is_not_counted_as_non_recommended(tmp_path, capsys):
     """确认题没有倾向：倾向列写「不适用」，不进「非倾向项」，单独提醒它不入账。"""
     page = _page(tmp_path)
