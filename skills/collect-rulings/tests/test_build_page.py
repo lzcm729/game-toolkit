@@ -481,3 +481,403 @@ def test_file_name_inside_a_url_is_not_a_repo_file(tmp_path):
     warnings, c = bp.check_quotes(_quote_sheet(["https://example.com/guide/index.html 第 3 节", "网页上的一句"],
                                                ["官方文档 https://example.com/README.md", "网页上的另一句"]), root)
     assert warnings == [] and c["skipped"] == 2
+
+
+# ---- 盲选：每张单抽几道裁决题，倾向先藏着，用户选完才显示 ----
+
+def _scenario(**then):
+    return {"when": "玩家按数字键 3。", "then": then or {"A": "没反应。", "B": "换成背包第三格的物品。"}}
+
+
+def _many_rulings(n, with_scenario=True):
+    """n 道裁决题的单：一组，题号 Q1…Qn。"""
+    data = _load()
+    base = data["groups"][0]["items"][0]
+    items = []
+    for i in range(1, n + 1):
+        d = copy.deepcopy(base)
+        d["id"] = "Q%d" % i
+        d.pop("scenario", None)
+        if with_scenario:
+            d["scenario"] = _scenario()
+        items.append(d)
+    data["groups"] = [{"id": "g", "title": "组", "items": items}]
+    return data
+
+
+def test_blind_pick_is_three_rulings_and_stable():
+    """抽谁由脚本按日期和题号定：出单的人不挑，同一张单每次重建抽到的都一样。"""
+    data = _many_rulings(9)
+    picked = bp.pick_blind(data)
+    assert len(picked) == 3 and len(set(picked)) == 3
+    assert set(picked) <= {"Q%d" % i for i in range(1, 10)}
+    assert bp.pick_blind(copy.deepcopy(data)) == picked
+    # 换一张单（日期不同）不该总抽到同样的题号：十个日期里至少出现两种抽法
+    seen = set()
+    for day in range(10, 20):
+        other = copy.deepcopy(data)
+        other["page"]["date"] = "2026-09-%d" % day
+        seen.add(tuple(sorted(bp.pick_blind(other))))
+    assert len(seen) > 1
+
+
+def test_blind_pick_skips_confirmations_and_takes_all_when_few():
+    data = _load()                      # 3 道裁决题 + 1 道确认题
+    assert sorted(bp.pick_blind(data)) == ["E1", "E2", "F1"]
+    data["page"]["blind"] = 1
+    assert len(bp.pick_blind(data)) == 1
+    data["page"]["blind"] = 0
+    assert bp.pick_blind(data) == []
+
+
+@pytest.mark.parametrize("value", [-1, 1.5, "3", True, None])
+def test_page_blind_must_be_a_non_negative_integer(value):
+    data = _load()
+    data["page"]["blind"] = value
+    errors, _ = bp.validate(data)
+    assert any("page.blind" in e for e in errors), errors
+
+
+def test_picked_question_without_scenario_is_an_error_naming_the_ids():
+    data = _many_rulings(2, with_scenario=False)
+    errors, _ = bp.validate(data)
+    hit = [e for e in errors if "scenario" in e]
+    assert hit and "Q1" in hit[0] and "Q2" in hit[0], errors
+    data["page"]["blind"] = 0           # 关掉盲选就不要求了
+    assert bp.validate(data)[0] == []
+
+
+@pytest.mark.parametrize("scenario, needle", [
+    ("玩家按数字键 3", "scenario 要是"),
+    ({"when": "", "then": {"A": "x", "B": "y"}}, "scenario 要是"),
+    ({"when": "玩家按数字键 3。", "then": {"A": "x"}}, "至少两个选项"),
+    ({"when": "玩家按数字键 3。", "then": {"A": "x", "Z": "y"}}, "不是这题的选项键"),
+    ({"when": "玩家按数字键 3。", "then": {"A": "x", "B": ""}}, "scenario 要是"),
+])
+def test_scenario_shape_is_checked_even_when_not_picked(scenario, needle):
+    data = _many_rulings(1)
+    data["page"]["blind"] = 0
+    data["groups"][0]["items"][0]["scenario"] = scenario
+    errors, _ = bp.validate(data)
+    assert any(needle in e for e in errors), errors
+
+
+def test_scenario_over_100_chars_only_warns():
+    data = _many_rulings(1)
+    data["groups"][0]["items"][0]["scenario"] = {"when": "情" * 60, "then": {"A": "甲" * 30, "B": "乙" * 30}}
+    errors, warnings = bp.validate(data)
+    assert errors == []
+    assert any("100 字" in w and "Q1" in w for w in warnings), warnings
+
+
+def test_blind_question_leaking_the_tendency_warns():
+    """盲选题先选的时候看得到标题、ctx、选项的规则句；这些地方写了倾向，藏标记就白藏。"""
+    data = _many_rulings(1)
+    item = data["groups"][0]["items"][0]
+    assert bp.validate(data)[1] == []                       # 样例本身不漏
+    item["ctx"] += "我建议认代码。"
+    item["opts"][0][2] = "装备栏两格。推荐，因为已经能跑。"     # 理由没按「倾向它：」写，页面切不开
+    _, warnings = bp.validate(data)
+    assert any("Q1" in w and "ctx" in w for w in warnings), warnings
+    assert any("Q1" in w and "倾向它：" in w for w in warnings), warnings
+    data["page"]["blind"] = 0                               # 不盲选的题不查这个
+    assert bp.validate(data)[1] == []
+
+
+def test_render_marks_only_picked_questions_with_a_shuffled_order(tmp_path):
+    data = _many_rulings(9)
+    before = copy.deepcopy(data)
+    picked = bp.pick_blind(data)
+    src = _write(tmp_path, data)
+    assert bp.main([str(src)]) == 0
+    assert json.loads(src.read_text(encoding="utf-8")) == before, "真值文件不该被改"
+    html = (tmp_path / "裁决单.html").read_text(encoding="utf-8")
+    assert html.count('"blindOrder"') == 3
+    injected = json.loads(html.split("const GROUPS = ", 1)[1].split(";\nconst OUTSIDE", 1)[0])
+    for d in injected[0]["items"]:
+        if d["id"] in picked:
+            assert sorted(d["blindOrder"]) == ["A", "B"]
+        else:
+            assert "blindOrder" not in d
+
+
+def test_blind_order_is_shuffled_and_puts_options_without_an_outcome_last():
+    """现有的单里倾向项多半排第一个：不打乱，闭着眼选第一个也算「和倾向一致」。"""
+    orders = set()
+    for i in range(40):
+        item = {"id": "Q%d" % i, "opts": [["A", "a", ""], ["B", "b", ""], ["C", "另定，在备注里写", ""]],
+                "scenario": _scenario()}
+        order = bp.blind_order("2026-09-22", item)
+        assert sorted(order) == ["A", "B", "C"] and order[-1] == "C"
+        orders.add(tuple(order))
+    assert orders == {("A", "B", "C"), ("B", "A", "C")}
+
+
+def test_main_reports_picked_ids_and_template_has_the_blind_hooks(tmp_path, capsys):
+    """只证明钩子进了页面；点「定了」之前真的看不到倾向，要在浏览器里看。"""
+    src = _write(tmp_path, _load())
+    assert bp.main([str(src)]) == 0
+    out = capsys.readouterr().out
+    assert "盲选" in out and all(i in out for i in ("E1", "E2", "F1"))
+    html = (tmp_path / "裁决单.html").read_text(encoding="utf-8")
+    for hook in ("定了，看倾向", "blindOpen(d)", "first:{...state.first}", "blind:[...BLIND]"):
+        assert hook in html, hook
+
+
+def test_old_result_without_blind_record_rebuilds_without_blind(tmp_path, capsys):
+    """落地后要回填 page.status 重建页面：盲选功能之前选完的单，不能因为没写 scenario 就建不出来。"""
+    data = _many_rulings(4, with_scenario=False)
+    src = _write(tmp_path, data)
+    (tmp_path / ("裁决结果-%s.json" % data["page"]["date"])).write_text(
+        json.dumps({"date": data["page"]["date"], "choices": {"Q1": "A"}, "notes": {}, "done": True}), encoding="utf-8")
+    assert bp.main([str(src)]) == 0
+    assert "按不盲选重建" in capsys.readouterr().out
+    assert '"blindOrder"' not in (tmp_path / "裁决单.html").read_text(encoding="utf-8")
+    # 结果里有盲选记录的（新单），重建时照样盲选，缺 scenario 照样拦
+    (tmp_path / ("裁决结果-%s.json" % data["page"]["date"])).write_text(
+        json.dumps({"date": data["page"]["date"], "choices": {}, "notes": {}, "first": {}, "blind": ["Q1"],
+                    "done": False}), encoding="utf-8")
+    assert bp.main([str(src)]) == 1
+    assert "scenario" in capsys.readouterr().err
+
+
+# ---- 盲选题先选时不显示选项字母：看得到的文字里按字母指选项，只提醒，脚本不替出单的人改写 ----
+
+def _blind_one():
+    data = _many_rulings(1)
+    return data, data["groups"][0]["items"][0]
+
+
+def _letter_warnings(data):
+    return [w for w in bp.validate(data)[1] if "短标签" in w]
+
+
+def _injected(tmp_path):
+    html = (tmp_path / "裁决单.html").read_text(encoding="utf-8")
+    return json.loads(html.split("const GROUPS = ", 1)[1].split(";\nconst OUTSIDE", 1)[0])
+
+
+def test_page_text_is_never_rewritten(tmp_path):
+    """试过出页时自动把「选 A」换成短标签：它把「A 项目」换成了「「甲」目」，把「E2 选 A」换成了本题的标签。
+    页面只照真值显示，抽中的题多一个 blindOrder，别的一个字不动。"""
+    data = _many_rulings(2)
+    data["page"]["blind"] = 1
+    src = _write(tmp_path, data)
+    assert bp.main([str(src)]) == 0
+    for shown, written in zip(_injected(tmp_path)[0]["items"], data["groups"][0]["items"]):
+        shown.pop("blindOrder", None)
+        assert shown == written
+
+
+def test_truth_file_cannot_carry_its_own_blind_order(tmp_path):
+    """blindOrder 只由脚本给抽中的题生成：真值文件里自己写一个会绕过抽题，写错键整页一张题卡都出不来。"""
+    data = _many_rulings(2)
+    data["page"]["blind"] = 0
+    data["groups"][0]["items"][0]["blindOrder"] = ["Z"]
+    src = _write(tmp_path, data)
+    assert bp.main([str(src)]) == 0
+    assert '"blindOrder"' not in (tmp_path / "裁决单.html").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("field, text, snippet", [
+    ("ctx", "两边直接冲突，选 A 就要改规则。", "选 A"),
+    ("ctx", "A 项要返工，方案 B 省事。", "A 项"),
+    ("title", "装备栏要不要单独做（选 A 还是选 B）", "选 A"),
+    ("when", "玩家选了 A 之后按数字键 3。", "选了 A"),
+    ("then", "同 A。", "同 A"),
+])
+def test_blind_question_text_naming_an_option_by_letter_warns(field, text, snippet):
+    data, item = _blind_one()
+    if field == "when":
+        item["scenario"]["when"] = text
+    elif field == "then":
+        item["scenario"]["then"]["B"] = text
+    else:
+        item[field] = text
+    hits = _letter_warnings(data)
+    assert len(hits) == 1 and "Q1" in hits[0] and snippet in hits[0], hits
+    data["page"]["blind"] = 0
+    assert _letter_warnings(data) == []
+
+
+def test_blind_option_text_naming_a_sibling_by_letter_warns():
+    """「同 A，但…」「在 A 的基础上」：选项的标签和说明里，单独一个选项字母几乎都是在指选项。"""
+    data, item = _blind_one()
+    item["opts"][1][2] = "同 A，但要多按一次确认。"
+    hits = _letter_warnings(data)
+    assert len(hits) == 1 and "Q1" in hits[0] and "同 A" in hits[0], hits
+    data["page"]["blind"] = 0
+    assert _letter_warnings(data) == []
+
+
+def test_letters_that_are_not_references_or_not_yet_visible_do_not_warn():
+    data, item = _blind_one()
+    # 背景里拿字母当名字很常见，单独的字母不查；「A 项目」「B 案例」「筛选 A 类」也不是在指选项
+    item["ctx"] += "例：A 开过的箱子 B 还能再开一次；A 项目和 B 案例都算，先筛选 A 类物品。"
+    # 牵连点「定了」之前不显示（它总是先写倾向项，照顺序猜就能猜中），点了以后字母也回来了
+    item["consequence"] = "选 A 要改物品规则；排期紧的话先照 A 做。"
+    tend = next(o for o in item["opts"] if len(o) > 3 and o[3])
+    tend[2] = tend[2].split("倾向它：")[0] + "倾向它：比 B 少一轮返工。"     # 理由也是点了才显示
+    assert _letter_warnings(data) == []
+
+
+def test_letter_reference_to_a_blind_question_from_elsewhere_warns():
+    """别的题、分组说明按「题号＋字母」提到盲选题的选项：那题先选时没有字母，提醒出单的人改成短标签。"""
+    data = _many_rulings(2)
+    assert bp.validate(data)[1] == []
+    data["groups"][0]["note"] = "先拍 Q1：Q2 只在 Q1 选 A 时才有意义。"
+    data["groups"][0]["items"][1]["title"] += "（Q1＝B 时）"
+    _, warnings = bp.validate(data)
+    hits = [w for w in warnings if "Q1" in w and "短标签" in w]
+    assert len(hits) == 2 and any("Q1 选 A" in w for w in hits) and any("Q1＝B" in w for w in hits), warnings
+    data["page"]["blind"] = 0
+    assert bp.validate(data)[1] == []
+
+
+def test_reason_mark_tolerates_a_space_before_the_colon():
+    """「倾向它 ：」多打一个空格，页面要照样把理由藏住：Python 和模板里是同一个写法。"""
+    data, item = _blind_one()
+    tend = next(o for o in item["opts"] if len(o) > 3 and o[3])
+    tend[2] = "装备栏两格，数字键 1、2 选格。倾向它 ：已经能跑。"
+    assert not [w for w in bp.validate(data)[1] if "倾向它" in w]
+    assert r"/倾向它\s*[：:]/" in bp.DEFAULT_TEMPLATE.read_text(encoding="utf-8")
+
+
+# ---- 盲选的例子：每个实质选项都要有结果，结果不能一样 ----
+
+def test_scenario_must_cover_every_real_option():
+    """三个实质选项只写了两个结果：没结果的那项排在最后、少一行「这时」，一眼就看得出它不一样。"""
+    data, item = _blind_one()
+    item["opts"].append(["C", "混合方案", "装备栏两格，背包前两格也当快捷栏。"])
+    errors, _ = bp.validate(data)
+    assert any("Q1" in e and "scenario" in e and "C" in e for e in errors), errors
+    item["opts"][2][1] = "另定，在备注里写"                  # 「另定」这类不用写
+    assert bp.validate(data)[0] == []
+    item["opts"][2][1] = "有别的做法，备注写清"
+    item["note_required"] = ["C"]                            # 要在备注里写清的选项也不用写
+    assert bp.validate(data)[0] == []
+
+
+def test_scenario_with_identical_outcomes_is_an_error():
+    data, item = _blind_one()
+    item["scenario"]["then"] = {"A": "没反应。", "B": "没反应。"}
+    errors, _ = bp.validate(data)
+    assert any("Q1" in e and "一样" in e for e in errors), errors
+
+
+# ---- 格式错的单：照常报错，不能在盲选检查里崩掉 ----
+
+@pytest.mark.parametrize("mutate", [
+    lambda d: d.__setitem__("groups", 1),
+    lambda d: d["groups"][0].__setitem__("items", 2),
+    lambda d: d["page"].__setitem__("intro", 3),
+    lambda d: d["groups"][0]["items"][0].__setitem__("opts", 3),
+    lambda d: d["groups"][0]["items"][0]["opts"][0].__setitem__(0, []),
+    lambda d: d["groups"][0]["items"][0].__setitem__("scenario", {"when": "x", "then": 3}),
+], ids=["groups", "items", "intro", "opts", "option-key", "scenario-then"])
+def test_malformed_sheet_is_reported_not_crashed(mutate):
+    data = _load()
+    mutate(data)
+    errors, _ = bp.validate(data)
+    assert errors
+
+
+# ---- 重建：交付之后盲选哪几题就定了，照结果文件里记的来 ----
+
+def _result_file(tmp_path, data, **body):
+    path = tmp_path / ("裁决结果-%s.json" % data["page"]["date"])
+    path.write_text(json.dumps({"date": data["page"]["date"], "notes": {}, **body}, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def test_rebuild_keeps_the_blind_set_recorded_in_the_result(tmp_path, capsys):
+    """重建时重抽，题目增删过就会抽到别的题：用户已经看过倾向的题成了盲选题，读数就脏了。"""
+    data = _many_rulings(6)
+    other = next(i for i in ("Q%d" % n for n in range(1, 7)) if i not in bp.pick_blind(data))
+    src = _write(tmp_path, data)
+    _result_file(tmp_path, data, choices={other: "A"}, first={other: "A"}, blind=[other, "Q99"], done=True)
+    assert bp.main([str(src)]) == 0
+    assert other in capsys.readouterr().out
+    assert [d["id"] for d in _injected(tmp_path)[0]["items"] if "blindOrder" in d] == [other]
+
+
+def test_rebuild_after_a_non_blind_result_stays_non_blind(tmp_path):
+    """旧单按不盲选重建以后，用户在新页面上再下载一次，结果里就有了 "blind": []：下一次重建还得是不盲选。"""
+    data = _many_rulings(4, with_scenario=False)
+    src = _write(tmp_path, data)
+    _result_file(tmp_path, data, choices={"Q1": "A"}, first={}, blind=[], done=True)
+    assert bp.main([str(src)]) == 0
+    assert '"blindOrder"' not in (tmp_path / "裁决单.html").read_text(encoding="utf-8")
+
+
+def test_explicit_zero_wins_over_a_recorded_blind_set(tmp_path):
+    data = _many_rulings(4)
+    data["page"]["blind"] = 0
+    src = _write(tmp_path, data)
+    _result_file(tmp_path, data, choices={"Q1": "A"}, first={"Q1": "A"}, blind=["Q1"], done=True)
+    assert bp.main([str(src)]) == 0
+    assert '"blindOrder"' not in (tmp_path / "裁决单.html").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("body", [
+    {},
+    {"choices": {"X9": "A"}},
+    {"choices": {"Q1": "A"}, "date": "2020-01-01"},
+], ids=["empty", "other-ids", "other-date"])
+def test_a_file_that_is_not_this_sheets_result_does_not_turn_blind_off(tmp_path, capsys, body):
+    data = _many_rulings(4, with_scenario=False)
+    src = _write(tmp_path, data)
+    (tmp_path / ("裁决结果-%s.json" % data["page"]["date"])).write_text(json.dumps(body), encoding="utf-8")
+    assert bp.main([str(src)]) == 1                         # 照常抽题，缺 scenario 照常拦
+    err = capsys.readouterr().err
+    assert "scenario" in err and "对不上" in err
+
+
+def test_last_line_is_about_quotes_even_when_there_are_none(tmp_path, capsys):
+    data = _many_rulings(1)
+    data["groups"][0]["items"][0]["quotes"] = []
+    src = _write(tmp_path, data)
+    assert bp.main([str(src)]) == 0
+    assert capsys.readouterr().out.strip().splitlines()[-1].startswith("引文核对：")
+
+
+def test_example_sheet_builds_without_any_warning(tmp_path, capsys):
+    """样例是出单的人照着抄的：它自己不能带着提醒。"""
+    src = _write(tmp_path, _load())
+    assert bp.main([str(src)]) == 0
+    assert "提醒" not in capsys.readouterr().err
+
+
+# ---- 第二轮复核后补的 ----
+
+def test_note_required_holding_something_that_is_not_a_key_is_reported_not_crashed():
+    data, item = _blind_one()
+    item["note_required"] = [{}]
+    errors, _ = bp.validate(data)
+    assert any("note_required" in e for e in errors), errors
+
+
+def test_question_with_an_unhashable_id_is_reported_even_when_a_result_file_exists(tmp_path, capsys):
+    data = _many_rulings(2)
+    data["groups"][0]["items"][0]["id"] = []
+    src = _write(tmp_path, data)
+    _result_file(tmp_path, data, choices={"Q2": "A"}, first={}, blind=[], done=True)
+    assert bp.main([str(src)]) == 1
+    assert "校验不过" in capsys.readouterr().err
+
+
+def test_rebuild_after_a_question_was_removed_does_not_draw_a_replacement(tmp_path, capsys):
+    """用户交回之后删掉一道题再重建：结果里那道题对不上了，但这份结果还是这张单的。
+    不能因此重抽：重抽会把他看着倾向答过的题换成盲选题。"""
+    data = _many_rulings(4)
+    data["page"]["blind"] = 1
+    gone = bp.pick_blind(data)[0]
+    src = _write(tmp_path, data)
+    _result_file(tmp_path, data, choices={"Q%d" % n: "A" for n in range(1, 5)}, first={gone: "A"}, blind=[gone],
+                 done=True)
+    data["groups"][0]["items"] = [d for d in data["groups"][0]["items"] if d["id"] != gone]
+    src.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    assert bp.main([str(src)]) == 0
+    io = capsys.readouterr()
+    assert gone in io.err and "不在这张单上" in io.err
+    assert '"blindOrder"' not in (tmp_path / "裁决单.html").read_text(encoding="utf-8")

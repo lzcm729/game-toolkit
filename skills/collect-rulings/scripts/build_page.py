@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import copy
 import csv
 import difflib
 import hashlib
@@ -56,12 +57,165 @@ def _is_str(v) -> bool:
     return isinstance(v, str) and v.strip() != ""
 
 
-def validate(data: dict) -> "tuple[list, list]":
-    """返回 (errors, warnings)。errors 非空就不该出页。"""
+# ---- 盲选：每张单抽几道裁决题，倾向先藏着，用户选完才显示 ----
+BLIND_DEFAULT = 3
+SCENARIO_MAX = 100  # scenario 的情形加各项结果，合计字数超过它就提醒
+REASON_MARK = re.compile(r"倾向它\s*[：:]")  # 倾向理由的开头；页面按它把理由藏到用户选完之后，模板里是同一个写法
+TENDENCY_WORD = re.compile(r"倾向|推荐|建议")
+
+
+def _rulings(data: dict):
+    """单上的裁决题，按出现顺序。确认题没有倾向，不参加盲选。形状不对的组和题跳过（validate 另报）。"""
+    groups = data.get("groups")
+    for g in groups if isinstance(groups, list) else []:
+        items = g.get("items") if isinstance(g, dict) else None
+        for d in items if isinstance(items, list) else []:
+            if isinstance(d, dict) and d.get("kind", "ruling") == "ruling" and _is_str(d.get("id")):
+                yield d
+
+
+def _opts_ok(d: dict) -> bool:
+    opts = d.get("opts")
+    return isinstance(opts, list) and bool(opts) and all(
+        isinstance(o, list) and len(o) >= 3 and all(isinstance(x, str) for x in o[:3]) and o[0] for o in opts)
+
+
+def _blind_n(page: dict) -> "int | None":
+    """page.blind：抽几道裁决题盲选，不写是 3，0 是关掉。写了别的返回 None。"""
+    if "blind" not in page:
+        return BLIND_DEFAULT
+    v = page["blind"]
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def _digest(*parts: str) -> str:
+    return hashlib.sha1("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+def pick_blind(data: dict) -> "list[str]":
+    """这张单哪几道裁决题盲选。按日期和题号的散列排、取前几道：抽谁不由出单的人挑，
+    题号不变时每次重建抽到的都一样。交付之后题目有增删，抽到的会变，所以 main 重建时
+    先看同目录的结果文件里记的是哪几题（prior_result），有就沿用，不重抽。"""
+    page = data.get("page") if isinstance(data.get("page"), dict) else {}
+    n = _blind_n(page)
+    if not n:
+        return []
+    date = str(page.get("date", ""))
+    ids = list(dict.fromkeys(d["id"] for d in _rulings(data)))
+    return sorted(ids, key=lambda i: _digest(date, i))[:n]
+
+
+def blind_order(date: str, item: dict) -> "list[str]":
+    """盲选题的选项显示顺序。倾向项常被写在第一个，不打乱的话「选第一个」就等于跟倾向。
+    scenario 里没写结果的选项（「另定，在备注里写」这类）留在最后。"""
+    sc = item.get("scenario")
+    then = sc.get("then") if isinstance(sc, dict) and isinstance(sc.get("then"), dict) else {}
+    keys = [o[0] for o in item.get("opts", [])]
+    shown = sorted((k for k in keys if k in then), key=lambda k: _digest(date, item["id"], k))
+    return shown + [k for k in keys if k not in then]
+
+
+def _key_pattern(keys) -> str:
+    """选项键（A、B、A1…）单独出现的写法：前后不挨着别的字母数字，「A1」里的 A、「v2.B3」里的 B 不算。"""
+    return r"(?<![A-Za-z0-9])(?:%s)(?![A-Za-z0-9])" % "|".join(sorted(map(re.escape, keys), key=len, reverse=True))
+
+
+def letter_ref(text, keys, bare: bool = False):
+    """文字里按字母指选项的写法（「选 A」「A 项」「方案 B」「选项 C」）：返回带前后文的原文片段，没有就 None。
+    bare=True 时单独一个选项字母也算（「同 A，但…」「在 A 的基础上」）。
+    只用来提醒，不改写：字母也可能不是选项（「玩家 A」「A 项目」「E2 选 A」里别的题的 A），
+    替出单的人换成短标签会把话换错。"""
+    if not isinstance(text, str) or not text or not keys:
+        return None
+    key = _key_pattern(keys)
+    pat = key if bare else r"(?<![筛候])(?:选了?|选项|方案)\s*%s|%s\s*(?:项(?!目)|方案|案(?!例))" % (key, key)
+    m = re.search(pat, text)
+    return text[max(0, m.start() - 6):m.end() + 6].strip() if m else None
+
+
+def _sheet_texts(data: dict):
+    """单上会提到别的题的文字：(在哪, 文字, 所属题号)。"""
+    page = data.get("page") if isinstance(data.get("page"), dict) else {}
+    intro = page.get("intro")
+    for line in intro if isinstance(intro, list) else []:
+        if isinstance(line, str):
+            yield "page.intro", line, None
+    groups = data.get("groups")
+    for g in groups if isinstance(groups, list) else []:
+        if not isinstance(g, dict):
+            continue
+        if isinstance(g.get("note"), str):
+            yield "组「%s」的 note" % g.get("title", ""), g["note"], None
+        items = g.get("items")
+        for d in items if isinstance(items, list) else []:
+            if isinstance(d, dict):
+                for field in ("title", "ctx", "consequence"):
+                    if isinstance(d.get(field), str):
+                        yield "%s.%s" % (d.get("id"), field), d[field], d.get("id")
+
+
+def _check_blind(data: dict, blind_ids: list, errors: list, warnings: list) -> None:
+    """被抽中的题：缺 scenario 是错；先选时看得到的文字里露了倾向、按字母指了选项，只提醒。
+    先选时看得到的是标题、例子、选项的标签和规则句，展开后还有背景、原文、代码事实；
+    牵连和「倾向它：」后面的理由点了「定了」才显示，不查。"""
+    ids = {i for i in blind_ids if isinstance(i, str)}
+    picked = [d for d in _rulings(data) if d["id"] in ids and _opts_ok(d)]
+    texts = list(_sheet_texts(data)) if picked else []
+    for d in picked:
+        keys = [o[0] for o in d["opts"]]
+        cross = re.compile(r"(?<![A-Za-z0-9])%s\s*(?:＝|=|选了?|取|为|是|的)?\s*%s" % (re.escape(d["id"]), _key_pattern(keys)))
+        for where, text, owner in texts:
+            if owner == d["id"] and where.endswith(".consequence"):
+                continue
+            m = cross.search(text)
+            if m:
+                warnings.append("%s 里按字母提到盲选题 %s 的选项（「%s」）：这题先选时不显示字母，改用选项的短标签"
+                                % (where, d["id"], m.group(0)))
+        # 这题自己的文字。标题和背景只查认得出的写法（「选 A」「A 项」）：背景里单独的字母多半是「玩家 A」这类叙述。
+        # 例子和选项自己的文字里，单独一个选项字母几乎都是在指选项（「同 A，但…」），一并查。
+        sc = d.get("scenario") if isinstance(d.get("scenario"), dict) else {}
+        then = sc.get("then") if isinstance(sc.get("then"), dict) else {}
+        spots = [("标题", d.get("title"), False), ("ctx", d.get("ctx"), False), ("例子的情形", sc.get("when"), True)]
+        spots += [("例子里选项 %s 的结果" % k, v, True) for k, v in then.items()]
+        for o in d["opts"]:
+            spots.append(("选项 %s 的标签" % o[0], o[1], True))
+            spots.append(("选项 %s 的说明" % o[0], REASON_MARK.split(o[2], 1)[0], True))
+        for where, text, bare in spots:
+            hit = letter_ref(text, keys, bare)
+            if hit:
+                warnings.append("盲选题 %s 的%s里按字母指选项（「%s」）：这题先选时不显示字母，改用选项的短标签；不是在指选项就不用管"
+                                % (d["id"], where, hit))
+    missing = [d["id"] for d in picked if d.get("scenario") is None]
+    if missing:
+        errors.append("盲选题 %s 缺 scenario：这几题被抽中先选后看倾向，各写一个各选项结果不同的具体情形"
+                      "（SKILL.md「写题」的 scenario）；交给别人拍的单、已经给用户看过的旧单，在 page 里写 \"blind\": 0"
+                      % "、".join(missing))
+    for d in picked:
+        for field in ("title", "ctx"):
+            m = TENDENCY_WORD.search(d[field]) if isinstance(d.get(field), str) else None
+            if m:
+                warnings.append("盲选题 %s 的 %s 里有「%s」：先选的时候看得到，倾向就藏不住了" % (d["id"], field, m.group(0)))
+        for o in d["opts"]:
+            mark = REASON_MARK.search(o[2])
+            if len(o) > 3 and o[3] and not mark:
+                warnings.append("盲选题 %s 的倾向理由没写在「倾向它：」后面：页面靠这几个字把理由藏到用户选完之后" % d["id"])
+            m = TENDENCY_WORD.search(o[1] + (o[2][:mark.start()] if mark else o[2]))
+            if m:
+                warnings.append("盲选题 %s 选项 %s 的文字里有「%s」：先选的时候看得到，理由只写在「倾向它：」后面"
+                                % (d["id"], o[0], m.group(0)))
+
+
+def validate(data: dict, blind_ids: "list | None" = None) -> "tuple[list, list]":
+    """返回 (errors, warnings)。errors 非空就不该出页。
+    blind_ids：这次盲选哪几题；不给就按 pick_blind 抽，给空列表是这次不盲选。"""
     errors, warnings = [], []
     page = data.get("page")
     if not isinstance(page, dict):
         return ["缺 page 块"], warnings
+    if _blind_n(page) is None:
+        errors.append("page.blind 要是 0 或正整数：每张单抽几道裁决题盲选，不写就是 %d；"
+                      "写 0 是关掉，只用于交给别人拍的单、已经给用户看过的旧单，和用户说这张不盲选的时候" % BLIND_DEFAULT)
+        blind_ids = []
     if not _is_str(page.get("title")):
         errors.append("page.title 要有")
     if not _is_str(page.get("date")) or not DATE.match(page["date"]):
@@ -120,7 +274,7 @@ def validate(data: dict) -> "tuple[list, list]":
             if not isinstance(opts, list) or not (2 <= len(opts) <= 3):
                 errors.append("%s 的选项要 2～3 个" % label)
                 opts = []
-            keys, recs = [], 0
+            keys, recs, labels = [], 0, {}
             for oi, o in enumerate(opts):
                 if not isinstance(o, list) or not (3 <= len(o) <= 4) or not all(isinstance(x, str) for x in o[:3]):
                     errors.append("%s.opts[%d] 要是 [键, 短标签, 选了会发生什么, 倾向标记?]" % (label, oi))
@@ -128,6 +282,7 @@ def validate(data: dict) -> "tuple[list, list]":
                 if not OPT_KEY.match(o[0]):
                     errors.append("%s.opts[%d] 键要是大写字母（A/B/C）" % (label, oi))
                 keys.append(o[0])
+                labels[o[0]] = o[1]
                 if not _is_str(o[1]):
                     errors.append("%s.opts[%d] 短标签不能空" % (label, oi))
                 if len(o) == 4 and o[3]:
@@ -145,6 +300,37 @@ def validate(data: dict) -> "tuple[list, list]":
                 for k in need:
                     if k not in keys:
                         errors.append("%s.note_required 里的 %s 不是这题的选项键" % (label, k))
+            sc = d.get("scenario")
+            if sc is not None:
+                then = sc.get("then") if isinstance(sc, dict) else None
+                if not (isinstance(sc, dict) and _is_str(sc.get("when")) and isinstance(then, dict)
+                        and all(isinstance(k, str) and _is_str(v) for k, v in then.items())):
+                    errors.append('%s.scenario 要是 {"when": 一个具体情形, "then": {选项键: 这时会怎样}}，都不能空' % label)
+                else:
+                    for k in then:
+                        if k not in keys:
+                            errors.append("%s.scenario.then 里的 %s 不是这题的选项键" % (label, k))
+                    if len(then) < 2:
+                        errors.append("%s.scenario.then 至少两个选项要写结果：只有一个结果，比不出差别" % label)
+                    else:
+                        # 没写结果的选项排在最后、少一行「这时」，一眼看得出它不一样：只有「另定」这类才能不写
+                        exempt = {k for k in need if isinstance(k, str)} if isinstance(need, list) else set()
+                        absent = [k for k in keys if k not in then and k not in exempt
+                                  and not labels.get(k, "").lstrip().startswith("另定")]
+                        if absent:
+                            errors.append("%s.scenario.then 缺选项 %s 的结果：每个选项都要写这时会怎样，"
+                                          "只有「另定」这类（标签以「另定」开头，或列在 note_required 里）可以不写"
+                                          % (label, "、".join(absent)))
+                        outcomes = [v.strip() for v in then.values()]
+                        if len(set(outcomes)) < len(outcomes):
+                            errors.append("%s.scenario.then 里有选项的结果一样：换一个各选项结果不同的情形" % label)
+                    text = sc["when"] + "".join(then.values())
+                    if len(text) > SCENARIO_MAX:
+                        warnings.append("%s.scenario 合计 %d 字，超过 %d 字：只写一个情形和各选项下看得到的结果"
+                                        % (label, len(text), SCENARIO_MAX))
+                    m = TENDENCY_WORD.search(text)
+                    if m:
+                        warnings.append("%s.scenario 里有「%s」：例子只写看得到的经过，不写倾向" % (label, m.group(0)))
             for field in ("title", "ctx"):
                 v = d.get(field)
                 if isinstance(v, str):
@@ -172,6 +358,7 @@ def validate(data: dict) -> "tuple[list, list]":
             names.add(name)
             if not any(x.strip() for x in entry[1]):
                 errors.append("outside[%d]「%s」没有内容就删掉这一组" % (oi, entry[0]))
+    _check_blind(data, pick_blind(data) if blind_ids is None else blind_ids, errors, warnings)
     return errors, warnings
 
 
@@ -520,7 +707,9 @@ def _js(obj) -> str:
     return json.dumps(obj, ensure_ascii=False, indent=1).replace("</", "<\\/")
 
 
-def render(data: dict, template: str) -> str:
+def render(data: dict, template: str, blind_ids: "list | None" = None) -> str:
+    """blind_ids 同 validate。盲选题在页面数据里多一个 blindOrder（选项的显示顺序），别的一个字不动；
+    真值文件也不动。blindOrder 只由这里生成，真值文件里自己写的会被去掉。"""
     if DATA_BEGIN not in template or DATA_END not in template:
         raise ValueError("模板里找不到 %s … %s 标记" % (DATA_BEGIN, DATA_END))
     page = dict(data["page"])
@@ -528,13 +717,50 @@ def render(data: dict, template: str) -> str:
     page.setdefault("intro", [])
     page.setdefault("eyebrow", "")
     page.setdefault("status", "")
+    picked = set(pick_blind(data) if blind_ids is None else blind_ids)
+    groups = copy.deepcopy(data["groups"])
+    for g in groups:
+        for d in g["items"]:
+            d.pop("blindOrder", None)
+            if d.get("id") in picked:
+                d["blindOrder"] = blind_order(str(page.get("date", "")), d)
     block = "const PAGE = %s;\nconst GROUPS = %s;\nconst OUTSIDE = %s;" % (
-        _js(page), _js(data["groups"]), _js(data.get("outside", [])))
+        _js(page), _js(groups), _js(data.get("outside", [])))
     head, rest = template.split(DATA_BEGIN, 1)
     _, tail = rest.split(DATA_END, 1)
     out = head + block + tail
     out = re.sub(r"<title>.*?</title>", "<title>%s</title>" % html.escape(page["title"]), out, count=1, flags=re.S)
     return out
+
+
+def prior_result(src: Path, data: dict):
+    """同目录里这张单已有的结果文件 → (结果, 文件名, 对不上的原因, 结果里不在单上的题号)。没有这个文件前三项都是 None；
+    有文件但不像这张单的结果（没有 choices、日期不同、选过的题一道都不在单上），结果是 None、原因写明。
+    只有一部分题号不在单上的照认：那是交回之后删了题，不认的话 main 会重抽，把用户看着倾向答过的题换成盲选题。"""
+    page = data.get("page")
+    if not (isinstance(page, dict) and isinstance(page.get("date"), str)):
+        return None, None, None, []
+    path = src.parent / ("裁决结果-%s.json" % page["date"])
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None, None, None, []
+    try:
+        got = json.loads(raw.decode("utf-8-sig"))
+    except ValueError:
+        return None, path.name, "读不成 JSON", []
+    groups = data.get("groups")
+    ids = {d.get("id") for g in (groups if isinstance(groups, list) else []) if isinstance(g, dict)
+           for d in (g.get("items") if isinstance(g.get("items"), list) else [])
+           if isinstance(d, dict) and isinstance(d.get("id"), str)}
+    if not isinstance(got, dict) or not isinstance(got.get("choices"), dict):
+        return None, path.name, "里面没有 choices", []
+    if got.get("date") not in (None, page["date"]):
+        return None, path.name, "它的日期是 %s" % got.get("date"), []
+    strangers = sorted(str(k) for k in got["choices"] if k not in ids)
+    if strangers and len(strangers) == len(got["choices"]):
+        return None, path.name, "题号 %s 不在这张单上" % "、".join(strangers[:5]), []
+    return got, path.name, None, strangers
 
 
 def main(argv=None) -> int:
@@ -559,7 +785,26 @@ def main(argv=None) -> int:
     if not isinstance(data, dict):
         print("%s 顶层要是 mapping" % src, file=sys.stderr)
         return 1
-    errors, warnings = validate(data)
+    # 落地后要回填 page.status 重建页面。这张单交付过的话，盲选哪几题照结果文件里记的来，不重抽：
+    # 结果里没有盲选记录的（盲选功能之前选的）这次不盲选，倾向用户都看过了，也不该因为缺 scenario 建不出页。
+    blind_ids, blind_note = None, ""
+    page = data.get("page")
+    prior, prior_name, why, gone = prior_result(src, data)
+    if why:
+        print("提醒：同目录的 %s 对不上这张单（%s），没当成它的结果。" % (prior_name, why), file=sys.stderr)
+    if gone:
+        print("提醒：同目录的 %s 里的题 %s 不在这张单上（交回之后删了题？），其余的照它来。"
+              % (prior_name, "、".join(gone[:5])), file=sys.stderr)
+    if prior is not None and not (isinstance(page, dict) and _blind_n(page) == 0):
+        if isinstance(prior.get("blind"), list):
+            recorded = {i for i in prior["blind"] if isinstance(i, str)}
+            blind_ids = [d["id"] for d in _rulings(data) if d["id"] in recorded]
+            blind_note = "同目录的 %s 里记着这张单的盲选题（%s），重建沿用，不重抽。" % (
+                prior_name, "、".join(blind_ids) if blind_ids else "没有")
+        else:
+            blind_ids = []
+            blind_note = "同目录的 %s 里没有盲选记录（盲选功能之前选的），这张单按不盲选重建。" % prior_name
+    errors, warnings = validate(data, blind_ids)
     for w in warnings:
         print("提醒：" + w, file=sys.stderr)
     if errors:
@@ -568,7 +813,7 @@ def main(argv=None) -> int:
     n_quotes = sum(len(d.get("quotes", [])) for g in data["groups"] for d in g["items"])
     root = Path(args.root) if args.root else repo_root(src.resolve().parent)
     if not n_quotes:
-        quote_line = ""
+        quote_line = "引文核对：这张单没有引文。"
     elif root is None:
         quote_line = "引文核对：裁决单不在 git 仓库里，跳过（--root 可以指定仓库根）。"
     else:
@@ -582,10 +827,16 @@ def main(argv=None) -> int:
                 c["total"], c["ok"], c["skipped"], "，%d 条有问题（见上方提醒）" % c["bad"] if c["bad"] else "")
     template = Path(args.template).read_text(encoding="utf-8")
     out = Path(args.out) if args.out else src.with_suffix(".html")
-    out.write_text(render(data, template), encoding="utf-8")
+    picked = pick_blind(data) if blind_ids is None else blind_ids
+    out.write_text(render(data, template, picked), encoding="utf-8")
     n_items = sum(len(g["items"]) for g in data["groups"])
     print("已生成 %s：%d 组 %d 题；不在单上的 %d 组。浏览器直接打开。"
           % (out, len(data["groups"]), n_items, len(data.get("outside", []))))
+    if blind_note:
+        print(blind_note)
+    elif picked:
+        print("盲选题：%s（页面上先选、后显示倾向）。"
+              % "、".join(d["id"] for d in _rulings(data) if d["id"] in set(picked)))
     if quote_line:
         print(quote_line)
     return 0

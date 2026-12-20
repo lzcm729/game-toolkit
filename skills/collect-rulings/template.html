@@ -51,6 +51,8 @@ h1{font-family:var(--serif);font-size:30px;line-height:1.3;margin:.3em 0 .4em;te
 .status b{color:var(--ok);font-weight:700;margin-right:6px}
 .legend{display:flex;flex-wrap:wrap;gap:14px;font-size:13px;color:var(--ink-2);margin-top:12px}
 .legend span{display:inline-flex;align-items:center;gap:6px}
+.legend span[hidden]{display:none}
+[inert]{opacity:.55}
 
 .layout{display:grid;grid-template-columns:1fr;gap:28px;margin-top:18px}
 @media (min-width:980px){.layout{grid-template-columns:200px 1fr}}
@@ -73,6 +75,15 @@ section.group{margin-bottom:36px}
 .tag{font-family:var(--mono);font-size:12px;padding:2px 7px;border-radius:5px;background:var(--surface-2);color:var(--ink-2);flex:none;margin-top:3px}
 .dec.done .tag{background:var(--accent-weak);color:var(--accent)}
 .tag.confirm{font-family:inherit;background:var(--rec-weak);color:var(--rec)}
+.tag.blind,.dec.done .tag.blind{font-family:inherit;background:var(--ink-2);color:var(--surface)}
+details.bg{margin:10px 0 12px}
+details.bg > summary{cursor:pointer;font-size:13px;color:var(--accent)}
+.case{font-size:14px;color:var(--ink);margin:10px 0 12px;max-width:72ch}
+.case b{font-weight:700;color:var(--accent)}
+.blind-hint{margin:0 0 10px}
+.opt small.then{color:var(--ink)}
+.commit{display:block;margin-top:10px}
+.btn:disabled{opacity:.5;cursor:not-allowed}
 .dec-h h3{font-size:16px;font-weight:700;margin:0;line-height:1.5;text-wrap:balance}
 .refs{display:flex;flex-wrap:wrap;gap:4px;margin:6px 0 0 0}
 .refs code{font-family:var(--mono);font-size:11.5px;color:var(--ink-3);background:transparent;border:1px solid var(--line);border-radius:4px;padding:0 5px}
@@ -99,7 +110,8 @@ section.group{margin-bottom:36px}
 .note-toggle{margin-top:10px;background:none;border:0;padding:0;color:var(--accent);font-size:13px}
 textarea{display:block;width:100%;margin-top:8px;min-height:62px;resize:vertical;font:inherit;font-size:14px;color:var(--ink);background:var(--ground);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
 
-.hide-done .dec.done{display:none}
+/* .keep：盲选题刚显示出倾向的那张卡。开着「只看没选的」也留着，不然倾向一出来卡片就被收走，用户看不到 */
+.hide-done .dec.done:not(.keep){display:none}
 .outside{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 18px}
 .outside summary{cursor:pointer;font-weight:500}
 .outside ul{margin:10px 0 0;padding-left:1.2em;color:var(--ink-2);font-size:14px}
@@ -136,6 +148,7 @@ textarea{display:block;width:100%;margin-top:8px;min-height:62px;resize:vertical
     <div class="legend">
       <span><span class="rec" style="margin:0">倾向</span>agent 的建议</span>
       <span><span class="tag" style="margin:0">ID</span>条目编号</span>
+      <span id="legendBlind" hidden><span class="tag blind" style="margin:0">盲选</span>先选一个，点「定了」才显示倾向，之后还能改</span>
     </div>
   </header>
 
@@ -160,8 +173,16 @@ if (PAGE.status){ document.getElementById("statusText").textContent = PAGE.statu
 const DOC_PATH = "rulings/" + PAGE.date;
 const LS_KEY = PAGE.storageKey;
 const ALL = GROUPS.flatMap(g => g.items);
-let state = {choices:{}, notes:{}, done:false, updatedAt:null};
-let db = null, docRef = null, saving = false, dirty = false, timer = null, lastRemote = "";
+/* 盲选题：build_page.py 抽的，带 blindOrder（选项的显示顺序）。点「定了」之前不显示倾向标记、倾向理由、选项字母和牵连；
+   点的那一刻把当时选的记进 state.first，之后和普通题一样，还能改。这个页面自己不会改已经记下的 first。 */
+let BLIND = ALL.filter(d => d.blindOrder).map(d => d.id);   /* 不是常量：见 unblind */
+const REASON = /倾向它\s*[：:]/;   /* 和 build_page.py 的 REASON_MARK 是同一个写法 */
+let state = {choices:{}, notes:{}, first:{}, done:false, updatedAt:null};
+let docRef = null, saving = false, dirty = false, timer = null;
+const keep = new Set();   /* 开着「只看没选的」时刚点了「定了」的盲选题：留在眼前，切一次筛选才收走 */
+const blindOpen = d => !!d.blindOrder && !state.first[d.id];
+const answered = d => !!state.choices[d.id] && !blindOpen(d);
+document.getElementById("legendBlind").hidden = !BLIND.length;
 
 const $ = s => document.querySelector(s);
 const el = (tag, attrs={}, ...kids) => {
@@ -175,12 +196,15 @@ const el = (tag, attrs={}, ...kids) => {
 
 function render(){
   const main = $("#main"), toc = $("#toc");
+  /* 整页重画（别的标签页或共享存储传来改动时也会走到）：展开着的背景、正在写的备注照原样留着 */
+  const opened = new Set([...main.querySelectorAll("details.bg[open]")].map(n => n.parentNode.id));
+  const act = document.activeElement, typing = act && act.tagName === "TEXTAREA" && act.id ? [act.id, act.selectionStart, act.selectionEnd] : null;
   main.replaceChildren(); toc.replaceChildren();
   for (const g of GROUPS){
     const sec = el("section",{class:"group",id:"g-"+g.id});
     sec.append(el("div",{class:"group-h"}, el("h2",{text:g.title}), el("span",{class:"owner",text:g.owner || ""})));
     if (g.note) sec.append(el("p",{class:"group-note",text:g.note}));
-    for (const d of g.items) sec.append(renderDecision(d));
+    for (const d of g.items) sec.append(renderDecision(d, opened.has("d-"+d.id)));
     main.append(sec);
     const a = el("a",{href:"#g-"+g.id}, el("span",{text:g.title}), el("span",{class:"n","data-g":g.id}));
     toc.append(a);
@@ -208,42 +232,82 @@ function render(){
   box.append(row); res.append(box); main.append(res);
   copy.addEventListener("click", copyResult);
   dl.addEventListener("click", downloadResult);
-  done.addEventListener("click", () => { state.done = true; queueSave(); refresh(); if (!docRef) downloadResult(); });
+  done.addEventListener("click", () => {
+    /* 盲选题选了却没点「定了」：倾向还没给用户看过，不替他点，也不收这份结果。
+       替他点的话，倾向刚显示出来那一刻就已经记成了先选，他要是这时关掉页面，这个样本就不干净。 */
+    const pending = ALL.filter(d => blindOpen(d) && state.choices[d.id]);
+    if (pending.length){
+      const msg = `${pending.map(d => d.id).join("、")} 选了还没点「定了，看倾向」：点了才算选完。`;
+      const card = document.getElementById("d-"+pending[0].id), hint = card.querySelector(".blind-hint");
+      $("#doneHint").textContent = msg;
+      if (hint) hint.textContent = msg;   /* 页底那条一滚就看不见了 */
+      card.scrollIntoView({block:"center"});
+      return;
+    }
+    state.done = true; queueSave(true); refresh(); if (!docRef) downloadResult();
+  });
   toc.append(el("a",{href:"#g-result"}, el("span",{text:"结果"}), el("span",{class:"n"})));
   refresh();
+  if (typing){ const t = document.getElementById(typing[0]); if (t){ t.hidden = false; t.focus(); t.setSelectionRange(typing[1], typing[2]); } }
 }
 
-function renderDecision(d){
-  const box = el("article",{class:"dec",id:"d-"+d.id});
+function renderDecision(d, bgOpen){
+  const box = el("article",{class:"dec" + (keep.has(d.id) ? " keep" : ""),id:"d-"+d.id});
   const head = el("div",{class:"dec-h"}, el("span",{class:"tag",text:d.id}));
   // 确认题问的是事实、没有倾向；「空着的全填成倾向」会跳过它
   if (d.kind === "confirmation") head.append(el("span",{class:"tag confirm",text:"请确认"}));
+  if (d.blindOrder) head.append(el("span",{class:"tag blind",text:"盲选"}));
   const hw = el("div"); hw.append(el("h3",{text:d.title}));
   const refs = el("div",{class:"refs"}); for (const r of (d.refs || [])) refs.append(el("code",{text:r}));
   hw.append(refs); head.append(hw); box.append(head);
-  box.append(el("p",{class:"ctx",text:d.ctx}));
+  const open = blindOpen(d);
+  const bg = [el("p",{class:"ctx",text:d.ctx})];
   if (d.quotes && d.quotes.length){
     const qs = el("div",{class:"quotes"});
     for (const [src, text] of d.quotes) qs.append(el("blockquote",{class:"quote"}, el("cite",{text:src}), el("span",{text})));
-    box.append(qs);
+    bg.push(qs);
   }
   if (d.facts && d.facts.length){
-    box.append(el("p",{class:"facts-h",text:"代码现在怎么做"}));
+    bg.push(el("p",{class:"facts-h",text:"代码现在怎么做"}));
     const ul = el("ul",{class:"facts"}); for (const f of d.facts) ul.append(el("li",{text:f}));
-    box.append(ul);
+    bg.push(ul);
   }
-  if (d.consequence) box.append(el("p",{class:"conseq"}, el("b",{text:"牵连　"}), document.createTextNode(d.consequence)));
+  const conseq = d.consequence ? el("p",{class:"conseq"}, el("b",{text:"牵连　"}), document.createTextNode(d.consequence)) : null;
+  // 盲选题先看例子，背景折起来，不够判断再展开；点「定了」前后折叠状态不变，免得页面跳
+  if (d.blindOrder){
+    const det = el("details",{class:"bg"}, el("summary",{text:"背景和原文"}), ...bg);
+    if (bgOpen) det.setAttribute("open","");
+    box.append(det);
+    // 牵连按字母指选项，又常常先写倾向那一项：先选时不显示，点了「定了」和倾向一起出现
+    if (conseq && !open) box.append(conseq);
+  } else { box.append(...bg); if (conseq) box.append(conseq); }
+  if (d.scenario) box.append(el("p",{class:"case"}, el("b",{text:"举个例子　"}), document.createTextNode(d.scenario.when)));
+  if (open) box.append(el("p",{class:"hint blind-hint",text:"这题先不显示倾向：选一个，点「定了，看倾向」之后再显示，那时还能改。"}));
   const fs = el("fieldset",{class:"opts"}, el("legend",{class:"hint",style:"position:absolute;left:-9999px",text:d.title}));
-  for (const [key,label,detail,rec] of d.opts){
+  const opts = d.blindOrder ? d.blindOrder.map(k => d.opts.find(o => o[0] === k)) : d.opts;
+  for (const [key,label,detail,rec] of opts){
     const id = `o-${d.id}-${key}`;
     const input = el("input",{type:"radio",name:"r-"+d.id,id,value:key});
     if (state.choices[d.id] === key) input.checked = true;
     input.addEventListener("change", () => { state.choices[d.id] = key; state.done = false; queueSave(); refresh(); });
-    const b = el("b",{text:`${key}　${label}`}); if (rec) b.append(el("span",{class:"rec",text:"倾向"}));
-    const span = el("span",{}, b); if (detail) span.append(el("small",{text:detail}));
+    const b = el("b",{text: open ? label : `${key}　${label}`}); if (rec && !open) b.append(el("span",{class:"rec",text:"倾向"}));
+    let text = detail || "";
+    if (open){ const i = text.search(REASON); if (i >= 0) text = text.slice(0, i).trim(); }
+    const span = el("span",{}, b); if (text) span.append(el("small",{text}));
+    const then = d.scenario && d.scenario.then[key];
+    if (then) span.append(el("small",{class:"then",text:"这时：" + then}));
     fs.append(el("label",{class:"opt",for:id}, input, span));
   }
   box.append(fs);
+  if (open){
+    const go = el("button",{class:"btn primary commit",type:"button",text:"定了，看倾向"});
+    go.disabled = !state.choices[d.id];
+    go.addEventListener("click", () => commitBlind(d));
+    box.append(go);
+  } else if (d.blindOrder){
+    const f = d.opts.find(o => o[0] === state.first[d.id]);
+    box.append(el("p",{class:"hint",text:`盲选：你先选的是 ${state.first[d.id]}${f ? `（${f[1]}）` : ""}。倾向已经显示，要改现在改。`}));
+  }
   const hasNote = !!(state.notes[d.id] || "").trim();
   const tbtn = el("button",{class:"note-toggle",type:"button","aria-expanded":String(hasNote),text: hasNote ? "备注" : "＋ 加备注"});
   const ta = el("textarea",{id:"n-"+d.id,placeholder:"补充说明，比如改哪条、改成什么；也可以在这里推翻选项本身"});
@@ -254,16 +318,31 @@ function renderDecision(d){
   return box;
 }
 
+function commitBlind(d){
+  if (!blindOpen(d) || !state.choices[d.id]) return;
+  state.first[d.id] = state.choices[d.id]; state.done = false;
+  const old = document.getElementById("d-"+d.id);
+  const bg = old && old.querySelector("details.bg");
+  if ($("#main").classList.contains("hide-done")) keep.add(d.id);
+  const fresh = renderDecision(d, !!(bg && bg.open));
+  if (old) old.replaceWith(fresh);
+  queueSave(); refresh();
+}
+
 function refresh(){
-  const n = ALL.filter(d => state.choices[d.id]).length;
+  /* 盲选题选了、还没点「定了」的不算选完：倾向还没看过 */
+  const n = ALL.filter(answered).length;
   $("#count").textContent = `已选 ${n} / ${ALL.length}`;
   $("#meter").style.width = (ALL.length ? 100*n/ALL.length : 0) + "%";
   for (const d of ALL){
     const box = document.getElementById("d-"+d.id);
-    if (box) box.classList.toggle("done", !!state.choices[d.id]);
+    if (!box) continue;
+    box.classList.toggle("done", answered(d));
+    const go = box.querySelector(".commit");
+    if (go) go.disabled = !state.choices[d.id];
   }
   for (const g of GROUPS){
-    const c = g.items.filter(d => state.choices[d.id]).length;
+    const c = g.items.filter(answered).length;
     const n2 = document.querySelector(`.toc .n[data-g="${g.id}"]`);
     if (n2){ n2.textContent = `${c}/${g.items.length}`; n2.classList.toggle("full", c === g.items.length); }
   }
@@ -278,9 +357,11 @@ function resultText(){
   for (const g of GROUPS){
     lines.push(`【${g.title}】`);
     for (const d of g.items){
-      const k = state.choices[d.id];
+      /* 盲选题没点「定了」之前不写选了哪项：选项字母本身会透出倾向（倾向项常是 A） */
+      const k = blindOpen(d) ? null : state.choices[d.id];
       const o = d.opts.find(x => x[0] === k);
       lines.push(`${d.id} ${d.title}：${o ? `${k}（${o[1]}）` : "（未选）"}`);
+      if (d.blindOrder) lines.push(`    盲选：${state.first[d.id] ? "先选 " + state.first[d.id] : (state.choices[d.id] ? "选了，还没点「定了」" : "还没选")}`);
       const note = (state.notes[d.id] || "").trim().replace(/\s*\n+\s*/g, " / ");
       if (note) lines.push(`    备注：${note}`);
     }
@@ -305,64 +386,104 @@ function downloadResult(){
 }
 
 function setSave(text, cls){ const s = $("#save"); s.textContent = text; s.className = "save" + (cls ? " "+cls : ""); }
-function snapshotBody(){ return {choices:state.choices, notes:state.notes, done:state.done, updatedAt:new Date().toISOString()}; }
-function saveLocal(){ try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch {} }
+/* first：盲选题点「定了」时选的那项；blind：这张单哪几题是盲选。scripts/read_rulings.py 和 blind_stats.py 读这两项。
+   每项都拷一份：保存要等网络，这期间用户还在选，不能让正在发出去的那份跟着变。 */
+function snapshotBody(){ return {choices:{...state.choices}, notes:{...state.notes}, first:{...state.first}, blind:[...BLIND], done:state.done, updatedAt:new Date().toISOString()}; }
+/* blind 一起存：下次打开靠它分辨哪些选择是盲选时做的（见 unblind）。unsynced：有改动还没存进共享存储，
+   下次打开以这里的为准推上去，不让共享存储里那份旧的盖回来。 */
+function saveLocal(){ try { localStorage.setItem(LS_KEY, JSON.stringify({...state, blind:BLIND, unsynced:dirty || saving})); } catch {} }
 
-function queueSave(){
-  saveLocal();
+/* now：点「我选好了」时不等那 700 毫秒，马上存，用户说「选好了」时 agent 读到的就是这一份 */
+function queueSave(now){
+  dirty = true; saveLocal();
   if (!docRef){ setSave("选择存在这个浏览器里"); return; }
-  dirty = true; setSave("保存中…");
-  clearTimeout(timer); timer = setTimeout(flush, 700);
+  setSave("保存中…");
+  clearTimeout(timer);
+  if (now) flush(); else timer = setTimeout(flush, 700);
 }
 async function flush(){
-  if (saving || !dirty) return;
+  if (saving || !dirty || !docRef) return;
   saving = true; dirty = false;
-  const body = snapshotBody();
-  try { await docRef.set(body); lastRemote = JSON.stringify({c:body.choices,n:body.notes,d:body.done}); setSave("已保存到共享存储，agent 读得到","ok"); }
+  let wait = 50;
+  try { await docRef.set(snapshotBody()); if (!dirty) setSave("已保存到共享存储，agent 读得到","ok"); }
   catch (e) {
-    if (e && e.code === "unavailable"){ dirty = true; setTimeout(flush, 800 + Math.random()*800); }
-    else setSave("保存失败：" + (e && e.code || "未知错误") + "，选择仍在本浏览器里","warn");
+    dirty = true;   /* 没存上的改动还算没存：这期间共享存储传来的不能盖掉它 */
+    if (e && e.code === "unavailable") wait = 800 + Math.random()*800;
+    else { wait = 0; setSave("保存失败：" + (e && e.code || "未知错误") + "，选择仍在本浏览器里","warn"); }
   }
   saving = false;
-  if (dirty) setTimeout(flush, 50);
+  saveLocal();   /* 更新 unsynced */
+  if (dirty && wait){ clearTimeout(timer); timer = setTimeout(flush, wait); }
 }
 
-function applyRemote(data){
-  if (!data) return;
-  const key = JSON.stringify({c:data.choices||{},n:data.notes||{},d:!!data.done});
-  if (key === lastRemote || dirty || saving) return;
-  lastRemote = key;
-  state.choices = {...(data.choices||{})}; state.notes = {...(data.notes||{})}; state.done = !!data.done;
+/* 别处传来的状态有两个来源：共享存储，和同一个浏览器里开着同一页的另一个标签页。这个页面按「一个人在一处作答」做：
+   传来的整份照收，后存的那份算数，不逐题合并。合并会把一边的选择和另一边的先选拼到一起，变成谁也没做过的一次改选。
+   照收的不写回去，所以两处不会来回写。只有一条不照收：这里点过「定了」的题，倾向已经给人看过，
+   它的先选不让传来的状态抹掉或改掉，不然这题会再「先选」一次。 */
+const OPT = Object.fromEntries(ALL.map(d => [d.id, new Set(d.opts.map(o => o[0]))]));
+const obj = o => (o && typeof o === "object" ? o : {});
+/* 只收字符串；单上有的题，选项键得是这题有的：空的、不存在的键会让盲选题该藏的不藏、藏过的又藏回去 */
+const pick = (o, ok) => Object.fromEntries(Object.entries(obj(o)).filter(([id, v]) => typeof v === "string" && ok(id, v)));
+const keyOk = (id, v) => OPT[id] ? OPT[id].has(v) : !!v;
+const clean = s => ({choices:pick(s.choices, keyOk), notes:pick(s.notes, () => true), first:pick(s.first, keyOk), done:!!s.done});
+const sig = s => JSON.stringify([s.choices, s.notes, s.first].map(o => Object.entries(o).sort()).concat(!!s.done));
+/* 存着的或传来的状态里，某道盲选题已经有选择、没有先选，那份状态又没把它记成盲选题：这个选择是看着倾向做的
+   （盲选功能之前的页面、关掉盲选时的页面、「空着的全填成倾向」）。这题这次按普通题显示，也不进结果的 blind，
+   免得点一下「定了」就把看着倾向选的记成先选。 */
+function unblind(s){
+  const c = obj(s.choices), f = obj(s.first), listed = Array.isArray(s.blind) ? s.blind : [];
+  for (const d of ALL) if (d.blindOrder && c[d.id] && !f[d.id] && !state.first[d.id] && !listed.includes(d.id)) delete d.blindOrder;
+  BLIND = ALL.filter(d => d.blindOrder).map(d => d.id);
+  document.getElementById("legendBlind").hidden = !BLIND.length;
+}
+function adopt(data, fromStore){
+  if (!data || typeof data !== "object") return;
+  const n = BLIND.length;
+  unblind(data);
+  const next = clean(data);
+  for (const [id, f] of Object.entries(state.first)) if (next.first[id] !== f){ next.first[id] = f; next.choices[id] = state.choices[id]; }
+  if (sig(next) === sig(state) && n === BLIND.length) return;
+  Object.assign(state, next);
+  if (fromStore) saveLocal();   /* 另一个标签页传来的不用再存：就是它刚存的 */
   render();
 }
+/* 读共享存储里原有的选择时先不让点：这时点了，存上去的是只有这一下的状态，原有的就被盖掉了 */
+const lock = on => { for (const n of document.querySelectorAll("#main, .actions")) n.inert = on; };
 
 function start(){
-  try { const raw = localStorage.getItem(LS_KEY); if (raw){ const s = JSON.parse(raw); state.choices = s.choices||{}; state.notes = s.notes||{}; state.done = !!s.done; } } catch {}
+  let stored = null;
+  try { stored = JSON.parse(localStorage.getItem(LS_KEY) || "null"); } catch {}
+  if (stored && typeof stored === "object"){ unblind(stored); Object.assign(state, clean(stored)); dirty = !!stored.unsynced; }
   render();
   $("#fillRec").addEventListener("click", () => {
     let n = 0;
-    for (const d of ALL){ if (!state.choices[d.id]){ const r = d.opts.find(o => o[3]); if (r){ state.choices[d.id] = r[0]; n++; } } }
-    state.done = false; render(); if (n) queueSave();
+    /* 盲选题没点「定了」的不替他填：填了就等于没盲选 */
+    for (const d of ALL){ if (!state.choices[d.id] && !blindOpen(d)){ const r = d.opts.find(o => o[3]); if (r){ state.choices[d.id] = r[0]; n++; } } }
+    if (!n) return;
+    state.done = false; render(); queueSave();
   });
   $("#onlyOpen").addEventListener("click", e => {
     const on = e.currentTarget.getAttribute("aria-pressed") !== "true";
     e.currentTarget.setAttribute("aria-pressed", String(on));
+    keep.clear(); for (const n of document.querySelectorAll(".dec.keep")) n.classList.remove("keep");
     $("#main").classList.toggle("hide-done", on);
   });
+  window.addEventListener("storage", e => { if (e.key !== LS_KEY || !e.newValue) return; try { adopt(JSON.parse(e.newValue)); } catch {} });
   /* 共享存储只在 Claude Code 发布成 Artifact 时才有（window.claude）；本地打开走不到这里，一切照常。 */
   if (!(window.claude && window.claude.use)) return;
-  window.claude.use("db").then(async d => {
-    db = d;
-    if (!db) return;
-    docRef = db.doc(DOC_PATH);
-    try {
-      const snap = await docRef.get();
-      if (snap.exists){ applyRemote(snap.data()); setSave("已载入共享存储里的选择","ok"); }
-      else if (Object.keys(state.choices).length){ dirty = true; flush(); }
+  lock(true); setSave("正在读共享存储里的选择…");
+  /* 读不到、读太久都退回只用本浏览器：docRef 留空，点「我选好了」会下载结果文件 */
+  const late = new Promise((_, no) => setTimeout(() => no({code:"读了 8 秒没回来"}), 8000));
+  const read = window.claude.use("db").then(async db => { if (!db) throw {code:"没有共享存储"}; const ref = db.doc(DOC_PATH); return [ref, await ref.get()]; });
+  Promise.race([read, late]).then(([ref, snap]) => {
+    docRef = ref; lock(false);
+    if (dirty || !snap.exists){
+      /* 这里有没同步上的改动，或共享存储里还没有：以这里的为准 */
+      if (dirty || Object.keys(state.choices).length){ dirty = true; setSave("保存中…"); flush(); }
       else setSave("还没选，选了会自动保存到共享存储");
-    } catch (e) { setSave("共享存储读取失败：" + (e && e.code || "未知错误") + "，选择仍在本浏览器里","warn"); }
-    docRef.onSnapshot(s => { if (s.exists) applyRemote(s.data()); }, () => {});
-  }).catch(() => setSave("共享存储没连上，选择仍在本浏览器里","warn"));
+    } else { adopt(snap.data(), true); setSave("已载入共享存储里的选择","ok"); }
+    ref.onSnapshot(s => { if (s.exists && !dirty && !saving) adopt(s.data(), true); }, () => {});
+  }).catch(e => { lock(false); setSave("共享存储读取失败：" + (e && e.code || "未知错误") + "，选择仍在本浏览器里","warn"); });
 }
 start();
 </script>
