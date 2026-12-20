@@ -1,6 +1,6 @@
 # game-toolkit
 
-Claude Code 插件源码仓库。当前版本 v4.24.1，游戏设计与实现契约工具箱：分层契约、设计文档工作流、配套编排、可插拔引擎适配的资源管线。
+Claude Code 插件源码仓库。当前版本 v4.25.0，游戏设计与实现契约工具箱：分层契约、设计文档工作流、配套编排、可插拔引擎适配的资源管线。
 
 > 本文是**维护者文档**（怎么改这个插件）。只想用它的话看 [README.md](README.md)。
 
@@ -89,7 +89,7 @@ evals/                          # 手动跑的评测（调外部 AI，不进普�
 ### skills/
 
 - **共享定义**：`layer-contracts/`（三件套与 split-doc-layers 共用的分层定义与 A 层契约门槛，不直接面向用户）
-- **设计流程**：`design-discuss/`（讨论+收录）、`design-iterate/`（多视角评审迭代）、`doc-consistency-check/`（文档矛盾检查）、`collect-rulings/`（裁决单页面收用户拍板：`裁决单.json` → build_page → HTML，结果 `裁决结果-<date>.json` → read_rulings 出复述表；Artifact 只是 Claude Code 上的可选传输，见其 references/）、`split-doc-layers/`（Framework/Content/Interface 三层拆分）、`doc-summary-layer/`（仓库详稿＋阅读平台摘要的两层管理，平台适配在项目侧）
+- **设计流程**：`design-discuss/`（讨论+收录）、`design-iterate/`（多视角评审迭代）、`doc-consistency-check/`（文档矛盾检查）、`collect-rulings/`（裁决单页面收用户拍板：`裁决单.json` → build_page → HTML，结果 `裁决结果-<date>.json` → read_rulings 出复述表；每张单抽几道裁决题盲选，先选后看倾向，blind_stats 汇总累计读数；页面交互没有自动化测试，改 template.html 后要在浏览器里走一遍，动了保存和同步就在页面里塞一个假的 `window.claude.use("db")` 走；Artifact 只是 Claude Code 上的可选传输，见其 references/）、`split-doc-layers/`（Framework/Content/Interface 三层拆分）、`doc-summary-layer/`（仓库详稿＋阅读平台摘要的两层管理，平台适配在项目侧）
 - **知识/理论**：`game-design-theory/`（四本设计书知识库）、`game-dev-lessons/`（实战判据与清单，已去项目锚点）、`model-predict-verify/`（数值问题的建模—推演—验证—更新工作环）、`game-ui-design/`（引擎无关的游戏 UI 原则）、`book-to-reference/`
 - **可选技术适配**：`react-game-ui/`（Web 栈的游戏 UI 实现模式，只在项目确实用 React 时才用）
 - **代码/文档同步**：`sync-code-ahead/`（代码→文档）、`sync-docs-ahead/`（文档→代码 gap 分析）
