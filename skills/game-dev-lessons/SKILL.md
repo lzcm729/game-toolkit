@@ -7,8 +7,9 @@ description: >
   Use when running or reading numeric simulations, tuning balance parameters, a tuning change shows no effect,
   simulation and in-game results disagree, checking whether a new mechanic, state, economy rule or threshold
   should be admitted, diagnosing playtest feedback such as "too weak", "didn't notice", "confusing",
+  the same complaint surviving several fixes,
   or writing acceptance criteria for a gameplay feature.
-  触发：数值模拟、调参、改了没效果、模拟和实机对不上、新机制准入、经济与奖惩、阈值、试玩反馈、玩家没注意到、玩法验收、五格、新设计项检查表、问题行。
+  触发：数值模拟、调参、改了没效果、模拟和实机对不上、新机制准入、经济与奖惩、阈值、试玩反馈、玩家没注意到、改了几轮玩家还说一样、玩法验收、五格、新设计项检查表、问题行。
 ---
 
 # 游戏开发实战经验
@@ -44,6 +45,7 @@ description: >
 
 10. 游戏侧的验收：验完整的消费链，按感知通道选测量方式
 11. 设计评审与试玩的节奏；判定条件只用玩家看得见的信息
+15. 修玩家报的毛病：先问照着修的那套设计对不对；连改三次结果不动就看结构
 
 ## 讨论设计的默认方式 → [references/discussing-design.md](references/discussing-design.md)
 
@@ -52,4 +54,4 @@ description: >
 
 ## 来源
 
-作者在一个 Godot 塔防项目（2026-04 至 07，约 450 条经验）和一个 UE 多人项目里积累的经验，2026-09 去掉项目锚点后收入；第 13 条与第 12 条的后五点来自 2026-10-25 那个 UE 项目的一次资源结构讨论；第 14 条由同一讨论引出，10-26 在两例上试用后定稿。第 12 条的「规则推出来的结果，不另加规则去压」来自 2026-12-20 同一个项目的一次规则讨论：新规则推出了一个看着像老毛病的结果，助手为压住它列了两个另加规则的选项，还写了一句没核过的「看得出来」；拍板人两个选项都不要，要求管不到的照实写，随后定为长期规矩。
+作者在一个 Godot 塔防项目（2026-04 至 07，约 450 条经验）和一个 UE 多人项目里积累的经验，2026-09 去掉项目锚点后收入；第 13 条与第 12 条的后五点来自 2026-10-25 那个 UE 项目的一次资源结构讨论；第 14 条由同一讨论引出，10-26 在两例上试用后定稿。第 12 条的「规则推出来的结果，不另加规则去压」来自 2026-12-20 同一个项目的一次规则讨论：新规则推出了一个看着像老毛病的结果，助手为压住它列了两个另加规则的选项，还写了一句没核过的「看得出来」；拍板人两个选项都不要，要求管不到的照实写，随后定为长期规矩。第 15 条来自 2026-12 同一个项目：同一处手感三周改了多轮，补偿规则反复增加、替换和删除，拍板人要求质疑设计、不打补丁；同一时期还有一次反例，助手没查实就把毛病算到设计头上，复核后查明是公共逻辑造成的。
